@@ -42,3 +42,16 @@ module load minimap2/2.28--he4a0461_1
 python3 dev/paftools/fix.py BIRCH/paftools.js fixed.js
 python3 dev/paftools/fuzz.py target/release/mmhap $PWD/fixed.js 1000 1000
 ```
+
+# dev/roundtrip.py: `mmhap call` against the haplotypes
+
+Reads only the output files and the FASTAs. In every block, putting the VCF's alleles into haplotype
+1 must give haplotype 2; H2POS and H2STRAND must point at the right bases; the tables must agree with
+the VCF. 2026-12-28, birch: 0 of 27,079 blocks wrong from `asm5.paf` (3,136,234 records) and 0 of
+47,118 from `mmat.paf.gz` (5,696,104 records). `bcftools norm -f` (1.20) moves none of the first and
+159 of the second, the 159 that mmhap counts as held at the start of their block.
+
+```sh
+mmhap call --paf aln.paf hap1.fa.gz hap2.fa.gz -o out
+python3 dev/roundtrip.py out hap1.fa.gz hap2.fa.gz
+```

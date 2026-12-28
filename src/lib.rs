@@ -9,6 +9,18 @@
 //!   normalised VCF, and counts per window and genome-wide.
 //! - [`call`]: the differences along one alignment.
 //! - [`paftools`]: `paftools.js call`, on a PAF with `cs:Z:` tags.
+//!
+//! ```no_run
+//! use mmhap::compare::{compare, read_paf, Options, Outputs};
+//!
+//! let hap1 = mmft::Indexed::require("hap1.fa.gz")?;
+//! let hap2 = mmft::Indexed::require("hap2.fa.gz")?;
+//! let alns = read_paf("aln.paf".as_ref(), &hap1, &hap2, 8)?;
+//! let out = Outputs { vcf: "birch.vcf.gz".as_ref(), provenance: None };
+//! let c = compare(alns, &hap1, &hap2, &Options::default(), &out)?;
+//! println!("{} SNPs in {} bases", c.summary.n.snps, c.summary.n.callable);
+//! # Ok::<(), anyhow::Error>(())
+//! ```
 
 pub mod call;
 pub mod compare;
