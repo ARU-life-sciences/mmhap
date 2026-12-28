@@ -27,3 +27,18 @@ dev/fixtures/sim.sh DIR
 - `mmat.paf.gz`: `mmat align -F pafx`, 940,297 records
 - `asm5.call.txt`, `asm5.call.vcf`, `asm5.call.err`: `paftools.js call` on `asm5.paf`; 734,937 VCF records
 - `paftools.js`: the script that made them (2.28-r1209; its `call` is the same in 2.31-r1302)
+
+# dev/paftools: `--paftools` against paftools.js
+
+`fix.py` writes paftools.js with the bugs that mmhap does not copy put right (`src/paftools.rs` lists
+them); `fuzz.py` compares `mmhap call --paftools` with it on random PAFs: text, VCF and stderr, byte
+for byte. 2026-12-28, minimap2 2.28's script: seeds 1000-7999, 14,000 comparisons, 0 differ (about
+40 s for 1,000 seeds). On birch's `asm5.paf` the output is identical too (758,559 lines of text,
+734,953 of VCF); against the script as it comes, 14 deletions that are partly covered twice are left
+out, and QSTRAND differs in 13,283 of 734,937 records.
+
+```sh
+module load minimap2/2.28--he4a0461_1
+python3 dev/paftools/fix.py BIRCH/paftools.js fixed.js
+python3 dev/paftools/fuzz.py target/release/mmhap $PWD/fixed.js 1000 1000
+```
