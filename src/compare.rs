@@ -8,19 +8,25 @@
 //! identical.
 
 use crate::call::{self, Edit, Kind, is_acgt};
+use crate::bridge::{self, Allelic};
+use crate::layout::{self, Event, Mark, Pairs, Tract, TractOptions};
 use crate::support::{self, Depth, Reads, Verdict};
 use anyhow::{Context, Result, bail};
-use mmat::net::{NetOptions, Piece, net};
+use mmat::net::{NetOptions, net};
 use mmat::{Alignment, Span};
 use mmft::Indexed;
 use mmvt::{Header, Number, Record, Type, Writer, WriterOpts};
 use rayon::prelude::*;
+use std::io::Write;
 use std::ops::AddAssign;
 use std::path::Path;
 
 #[derive(Clone, Debug)]
 pub struct Options {
     pub net: NetOptions,
+    /// joining neighbouring blocks over an insertion or deletion; `None` not to
+    pub join: Option<bridge::Options>,
+    pub tracts: TractOptions,
     /// window length
     pub window: u64,
     /// the sample's name in the VCF
@@ -30,7 +36,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { net: NetOptions::default(), window: 100_000, sample: "sample".into(), threads: 1 }
+        Options { net: NetOptions::default(), join: Some(Default::default()), tracts: Default::default(), window: 100_000, sample: "sample".into(), threads: 1 }
     }
 }
 
@@ -127,8 +133,10 @@ impl AddAssign for Tally {
 pub struct Summary {
     pub hap1_bases: u64,
     pub hap2_bases: u64,
-    /// alignments read, blocks kept, and the bases of each haplotype in them
+    /// alignments read, those kept (whole or in part) as allelic, the blocks
+    /// they make, and the bases of each haplotype in them
     pub alignments: usize,
+    pub allelic: usize,
     pub blocks: usize,
     pub hap1_aligned: u64,
     pub hap2_aligned: u64,
@@ -147,6 +155,14 @@ pub struct Summary {
     /// indels at the start of their block that `bcftools norm` would move
     /// left out of it
     pub at_edge: u64,
+    pub inversions: u64,
+    pub inverted_bases: u64,
+    /// places where haplotype 2 joins two sequences of haplotype 1
+    pub joins: u64,
+    pub tracts: u64,
+    pub tract_bases: u64,
+    /// the shortest tract
+    pub tract_min: u64,
     /// the k-mers' length and the reads' depth, if there are reads
     pub reads: Option<(usize, Depth)>,
 }
@@ -188,6 +204,7 @@ impl Summary {
         row("hap1_bases", self.hap1_bases.to_string());
         row("hap2_bases", self.hap2_bases.to_string());
         row("alignments_read", self.alignments.to_string());
+        row("alignments_allelic", self.allelic.to_string());
         row("blocks", self.blocks.to_string());
         row("hap1_bases_in_blocks", self.hap1_aligned.to_string());
         row("hap2_bases_in_blocks", self.hap2_aligned.to_string());
@@ -217,6 +234,13 @@ impl Summary {
         row("complex", n.complex.to_string());
         row("indels_held_at_block_start", self.at_edge.to_string());
         row("indels_left_out_ambiguous", self.ambiguous.to_string());
+        row("inversions", self.inversions.to_string());
+        row("inverted_bases", self.inverted_bases.to_string());
+        row("breakend_pairs", self.joins.to_string());
+        row("tract_min_length", self.tract_min.to_string());
+        row("tracts", self.tracts.to_string());
+        row("tract_bases", self.tract_bases.to_string());
+        row("tract_fraction_of_aligned", ratio(self.tract_bases, self.hap1_aligned, 4));
         if let Some((k, d)) = self.reads {
             let r = &n.reads;
             row("kmer_length", k.to_string());
@@ -271,15 +295,24 @@ struct Called {
     first: usize,
     windows: Vec<Tally>,
     sum: Summary,
+    marks: Vec<Mark>,
+    /// lines of insertions.tsv
+    rows: String,
 }
 
-struct Fetch {
-    hap1: mmft::io::fai::Fetcher,
-    hap2: mmft::io::fai::Fetcher,
+pub(crate) struct Fetch {
+    pub hap1: mmft::io::fai::Fetcher,
+    pub hap2: mmft::io::fai::Fetcher,
+}
+
+impl Fetch {
+    pub fn new(hap1: &Indexed, hap2: &Indexed) -> Result<Fetch> {
+        Ok(Fetch { hap1: hap1.fetcher()?, hap2: hap2.fetcher()? })
+    }
 }
 
 /// The reverse complement, in place; anything but A, C, G and T as it is.
-fn revcomp(s: &mut [u8]) {
+pub(crate) fn revcomp(s: &mut [u8]) {
     s.reverse();
     for b in s {
         *b = match *b {
@@ -294,7 +327,7 @@ fn revcomp(s: &mut [u8]) {
 
 /// A block's two stretches, haplotype 2's on haplotype 1's strand, and the
 /// differences between them.
-fn block_edits(p: &Piece, hap1: &Indexed, hap2: &Indexed, f: &mut Fetch) -> Result<(Vec<u8>, Vec<u8>, Vec<Edit>)> {
+fn block_edits(p: &Allelic, hap1: &Indexed, hap2: &Indexed, f: &mut Fetch) -> Result<(Vec<u8>, Vec<u8>, Vec<Edit>)> {
     let a = &p.aln;
     let (te, qe) = (&hap1.fai.entries[a.target.seq], &hap2.fai.entries[a.query.seq]);
     let (mut t, mut q) = (Vec::new(), Vec::new());
@@ -323,7 +356,7 @@ fn block_edits(p: &Piece, hap1: &Indexed, hap2: &Indexed, f: &mut Fetch) -> Resu
 }
 
 fn call_block(
-    p: &Piece,
+    p: &Allelic,
     id: usize,
     hap1: &Indexed,
     hap2: &Indexed,
@@ -333,6 +366,7 @@ fn call_block(
 ) -> Result<Called> {
     let a = &p.aln;
     let (t, q, edits) = block_edits(p, hap1, hap2, f)?;
+    let (te, qe) = (&hap1.fai.entries[a.target.seq], &hap2.fai.entries[a.query.seq]);
     let t0 = a.target.start;
     let first = (t0 / window) as usize;
     let mut windows = vec![Tally::default(); ((a.target.end.max(t0 + 1) - 1) / window) as usize - first + 1];
@@ -347,14 +381,24 @@ fn call_block(
             i = stop;
         }
     };
+    let (mut marks, mut rows) = (Vec::new(), String::new());
     let mut i = 0;
     let verdict = |n: usize| reads.map(|(b, d)| d.verdict(b.alleles[n]) as usize);
     for (n, e) in edits.iter().enumerate() {
         same(i, e.t, &mut windows);
         i = e.t + e.tl;
         let w = &mut windows[win(e.t.min(t.len() - 1))];
+        let long = e.tl.abs_diff(e.ql) >= LONG;
+        let kind = e.kind(&t, &q);
+        if !matches!(kind, Kind::Unknown) && (long || matches!(kind, Kind::Snp | Kind::Complex)) {
+            marks.push(Mark { at: t0 + e.t as u64, len: e.tl as u64, cost: 0 });
+        }
+        if long && writable(e, &t, &q) {
+            let c = reads.map(|(b, d)| (b.alleles[n], d.verdict(b.alleles[n])));
+            insertion_row(&mut rows, p, (te, qe), (&t, &q), &edits, n, c);
+        }
         let size = |n: usize| SIZES.iter().rposition(|&s| n >= s).unwrap_or(0);
-        match e.kind(&t, &q) {
+        match kind {
             Kind::Unknown => {}
             Kind::Snp => {
                 w.callable += 1;
@@ -409,7 +453,84 @@ fn call_block(
         sum.n += *w;
     }
     let block = Block { id, target: a.target, query: a.query, reverse: a.reverse, chain: p.chain + 1, n: sum.n };
-    Ok(Called { block, t, q, edits, first, windows, sum })
+    Ok(Called { block, t, q, edits, first, windows, sum, marks, rows })
+}
+
+/// Insertions and deletions from this long on are structural variants.
+pub const LONG: usize = 50;
+/// The bases looked at on each side of an insertion for its flanks' identity.
+const FLANK: usize = 100;
+
+const INSERTIONS: &str = "sequence\tstart\tend\th2_sequence\th2_start\th2_end\th2_strand\ton\tlength\tclass\tslide\tduplication\tflank_identity\tkc1\tkc2\tfilter\tinserted\n";
+
+/// How far to the right the gap can go: the bases after the inserted ones
+/// that repeat their start. A target-site duplication is such a repeat.
+fn slide(s: &[u8], at: usize, len: usize) -> usize {
+    s[at..].iter().zip(&s[at + len..]).take_while(|(a, b)| a == b).count()
+}
+
+/// The share of the bases beside edit `n`, up to [`FLANK`] on each side, that
+/// are the same in both haplotypes.
+fn flank_identity(t: &[u8], edits: &[Edit], n: usize) -> f64 {
+    let e = &edits[n];
+    let (from, to) = (e.t.saturating_sub(FLANK), (e.t + e.tl + FLANK).min(t.len()));
+    let all = (e.t - from) + (to - e.t - e.tl);
+    let before = edits[..n].iter().rev().take_while(|x| x.t + x.tl.max(1) > from);
+    let after = edits[n + 1..].iter().take_while(|x| x.t < to);
+    let diff: usize = before.chain(after).map(|x| x.tl.max(x.ql.min(1))).sum();
+    if all == 0 { 0.0 } else { 1.0 - diff.min(all) as f64 / all as f64 }
+}
+
+fn insertion_row(
+    o: &mut String,
+    p: &Allelic,
+    (te, qe): (&mmft::io::fai::Entry, &mmft::io::fai::Entry),
+    (t, q): (&[u8], &[u8]),
+    edits: &[Edit],
+    n: usize,
+    reads: Option<(support::Counts, Verdict)>,
+) {
+    use std::fmt::Write;
+    let (e, a) = (&edits[n], &p.aln);
+    // the haplotype with the longer allele, and that allele
+    let (on, s, at, len) = if e.ql > e.tl { (2, q, e.q, e.ql) } else { (1, t, e.t, e.tl) };
+    let clean = e.tl.min(e.ql) == 0;
+    let n_slide = if clean { slide(s, at, len) } else { 0 };
+    let class = match n_slide {
+        _ if !clean => "complex",
+        // another whole copy of what is beside it
+        x if x >= len => "tandem",
+        2..=20 => "tsd",
+        _ => "plain",
+    };
+    let dup = if class == "tsd" { &s[at..at + n_slide] } else { b"." };
+    let (qs, qx) = if a.reverse { (a.query.end - (e.q + e.ql) as u64, a.query.end - e.q as u64) } else { (a.query.start + e.q as u64, a.query.start + (e.q + e.ql) as u64) };
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let count = |i: usize| reads.and_then(|(c, _)| c[i]).map_or(".".to_string(), |c| c.to_string());
+    let filter = match reads.map(|r| r.1) {
+        None => ".",
+        Some(Verdict::Confirmed) => "PASS",
+        Some(Verdict::Unseen) => "unseen",
+        Some(Verdict::Multi) => "multi",
+        Some(Verdict::Unknown) => "nokmer",
+    };
+    let t0 = a.target.start;
+    // writing to a String cannot fail
+    let _ = writeln!(
+        o,
+        "{}\t{}\t{}\t{}\t{qs}\t{qx}\t{}\t{on}\t{}\t{class}\t{n_slide}\t{}\t{:.3}\t{}\t{}\t{filter}\t{}",
+        text(&te.name),
+        t0 + e.t as u64,
+        t0 + (e.t + e.tl) as u64,
+        text(&qe.name),
+        if a.reverse { '-' } else { '+' },
+        e.ql.abs_diff(e.tl),
+        text(dup),
+        flank_identity(t, edits, n),
+        count(0),
+        count(1),
+        text(&s[at..at + len])
+    );
 }
 
 /// Whether VCF can hold the alleles: A, C, G, T and N.
@@ -424,12 +545,17 @@ pub struct Outputs<'a> {
     pub vcf: &'a Path,
     /// the VCF's provenance line
     pub provenance: Option<String>,
+    /// the table of insertions and deletions of 50 bases or more, if wanted,
+    /// with the line to write before its header
+    pub insertions: Option<(Box<dyn Write + 'a>, String)>,
 }
 
 /// What a run gives besides the VCF.
 pub struct Comparison {
     pub summary: Summary,
     pub blocks: Vec<Block>,
+    pub pairs: Pairs,
+    pub tracts: Vec<Tract>,
     /// for each sequence of haplotype 1, its windows
     pub windows: Vec<Vec<Tally>>,
 }
@@ -437,7 +563,7 @@ pub struct Comparison {
 /// Calls the differences along the allelic ones of `alns`, writes the VCF,
 /// and gives the counts. With the reads' k-mers, each difference is checked
 /// against them.
-pub fn compare(alns: Vec<Alignment>, hap1: &Indexed, hap2: &Indexed, reads: Option<&Reads>, opts: &Options, out: &Outputs) -> Result<Comparison> {
+pub fn compare(alns: Vec<Alignment>, hap1: &Indexed, hap2: &Indexed, reads: Option<&Reads>, opts: &Options, out: Outputs) -> Result<Comparison> {
     if opts.window == 0 {
         bail!("windows must be at least 1 base long");
     }
@@ -447,13 +573,25 @@ pub fn compare(alns: Vec<Alignment>, hap1: &Indexed, hap2: &Indexed, reads: Opti
         alignments: alns.len(),
         ..Default::default()
     };
-    let mut kept = net(&alns, &opts.net)?.kept;
+    let mut kept: Vec<Allelic> = net(&alns, &opts.net)?.kept.into_iter().map(|p| Allelic { aln: p.aln, chain: p.chain }).collect();
     drop(alns);
     kept.retain(|p| !p.aln.target.is_empty() && !p.aln.query.is_empty());
     kept.sort_by_key(|p| (p.aln.target.seq, p.aln.target.start));
-    sum.blocks = kept.len();
-
+    sum.allelic = kept.len();
     let pool = rayon::ThreadPoolBuilder::new().num_threads(opts.threads).build()?;
+    if let Some(o) = &opts.join {
+        kept = bridge::join(kept, hap1, hap2, &pool, o)?;
+    }
+    sum.blocks = kept.len();
+    let laid: Vec<Block> = kept
+        .iter()
+        .enumerate()
+        .map(|(i, p)| Block { id: i + 1, target: p.aln.target, query: p.aln.query, reverse: p.aln.reverse, chain: p.chain + 1, n: Tally::default() })
+        .collect();
+    let pairs = Pairs::new(&laid, hap1.fai.entries.len(), hap2.fai.entries.len());
+    let events = layout::events(&laid, &pairs);
+    drop(laid);
+
     let support = reads.map(|r| look_up(&kept, hap1, hap2, r, opts.threads, &pool)).transpose()?;
     sum.reads = support.as_ref().zip(reads).map(|((_, d), r)| (r.k(), *d));
 
@@ -478,6 +616,16 @@ pub fn compare(alns: Vec<Alignment>, hap1: &Indexed, hap2: &Indexed, reads: Opti
         )),
     };
     let gt = h.std_format("GT")?;
+    let sv = Sv {
+        name: k_name,
+        pos: k_pos,
+        kind: h.std_info("SVTYPE")?,
+        len: h.std_info("SVLEN")?,
+        end: h.std_info("END")?,
+        mate: h.std_info("MATEID")?,
+        gt,
+    };
+    h.std_alt("INV")?;
     h.sample(&opts.sample)?;
     // no reference: the records are normalised already, and normalising by the
     // reference alone could move one out of its block, over another's
@@ -486,6 +634,22 @@ pub fn compare(alns: Vec<Alignment>, hap1: &Indexed, hap2: &Indexed, reads: Opti
 
     let mut windows: Vec<Vec<Tally>> = hap1.fai.entries.iter().map(|e| vec![Tally::default(); e.len.div_ceil(opts.window) as usize]).collect();
     let mut blocks = Vec::with_capacity(kept.len());
+    let mut marks = Vec::with_capacity(kept.len());
+    let mut insertions = out.insertions;
+    if let Some((f, head)) = &mut insertions {
+        write!(f, "{head}{INSERTIONS}").context("cannot write the insertions table")?;
+    }
+    for e in &events {
+        match e {
+            Event::Inversion { start, end, .. } => {
+                sum.inversions += 1;
+                sum.inverted_bases += end - start;
+            }
+            Event::Join { .. } => sum.joins += 1,
+        }
+    }
+    // rearrangements go in between the blocks' records, in order
+    let mut others = event_records(&events, hap1, hap2, &ids, &sv)?.into_iter().peekable();
     let (mut rec, mut alt) = (Record::new(), Vec::new());
     let mut id = 0;
     for contig in kept.chunk_by(|a, b| a.aln.target.seq == b.aln.target.seq) {
@@ -495,7 +659,7 @@ pub fn compare(alns: Vec<Alignment>, hap1: &Indexed, hap2: &Indexed, reads: Opti
                 part.par_iter()
                     .enumerate()
                     .map_init(
-                        || Ok::<_, anyhow::Error>(Fetch { hap1: hap1.fetcher()?, hap2: hap2.fetcher()? }),
+                        || Fetch::new(hap1, hap2),
                         |f, (i, p)| {
                             let f = f.as_mut().map_err(|e| anyhow::anyhow!("{e:#}"))?;
                             let r = support.as_ref().map(|(b, d)| (&b[id + i], *d));
@@ -521,13 +685,21 @@ pub fn compare(alns: Vec<Alignment>, hap1: &Indexed, hap2: &Indexed, reads: Opti
                     alt.extend_from_slice(&c.t[e.t - pad..e.t]);
                     alt.extend_from_slice(&c.q[e.q..e.q + e.ql]);
                     rec.clear();
-                    rec.set_pos(ids[b.target.seq], b.target.start + (e.t - pad) as u64 + 1);
+                    let pos = b.target.start + (e.t - pad) as u64 + 1;
+                    while let Some((_, r)) = others.next_if(|o| o.0 < (b.target.seq, pos)) {
+                        w.write(&r)?;
+                    }
+                    rec.set_pos(ids[b.target.seq], pos);
                     rec.set_alleles(rf, &[&alt[..]])?;
                     rec.info_str(k_name, name)?;
                     let q0 = if b.reverse { b.query.end - (e.q + e.ql) as u64 } else { b.query.start + (e.q - pad) as u64 };
                     rec.info_int(k_pos, i32::try_from(q0 + 1).context("a haplotype 2 position is over 2^31, which VCF cannot hold")?);
                     rec.info_str(k_strand, if b.reverse { b"-" } else { b"+" })?;
                     rec.info_int(k_block, i32::try_from(b.id)?);
+                    if e.tl.abs_diff(e.ql) >= LONG {
+                        rec.info_str(sv.kind, if e.ql > e.tl { b"INS" } else { b"DEL" })?;
+                        rec.info_int(sv.len, i32::try_from(e.ql as i64 - e.tl as i64)?);
+                    }
                     if let (Some((k1, k2, unseen, multi, nokmer)), Some((s, d))) = (checks, &support) {
                         let counts = s[b.id - 1].alleles[n];
                         for (key, c) in [k1, k2].into_iter().zip(counts) {
@@ -550,22 +722,102 @@ pub fn compare(alns: Vec<Alignment>, hap1: &Indexed, hap2: &Indexed, reads: Opti
                     windows[b.target.seq][c.first + i] += *n;
                 }
                 sum.add(&c.sum);
+                if let Some((f, _)) = &mut insertions {
+                    f.write_all(c.rows.as_bytes()).context("cannot write the insertions table")?;
+                }
+                marks.push(c.marks);
                 blocks.push(c.block);
             }
         }
     }
+    for (_, r) in others {
+        w.write(&r)?;
+    }
+    if let Some((f, _)) = &mut insertions {
+        f.flush().context("cannot write the insertions table")?;
+    }
     sum.records = w.finish()?.records;
-    Ok(Comparison { summary: sum, blocks, windows })
+    let tracts = layout::tracts(&blocks, &marks, &opts.tracts);
+    sum.tracts = tracts.len() as u64;
+    sum.tract_bases = tracts.iter().map(|t| t.end - t.start).sum();
+    sum.tract_min = opts.tracts.min_len;
+    Ok(Comparison { summary: sum, blocks, windows, pairs, tracts })
+}
+
+/// The keys of a rearrangement's record.
+struct Sv {
+    name: mmvt::InfoKey,
+    pos: mmvt::InfoKey,
+    kind: mmvt::InfoKey,
+    len: mmvt::InfoKey,
+    end: mmvt::InfoKey,
+    mate: mmvt::InfoKey,
+    gt: mmvt::FormatKey,
+}
+
+/// The records of inversions (`<INV>`) and of joins (two breakends each), by
+/// sequence and POS.
+fn event_records(events: &[Event], hap1: &Indexed, hap2: &Indexed, ids: &[u32], k: &Sv) -> Result<Vec<((usize, u64), Record)>> {
+    let mut f = hap1.fetcher()?;
+    let mut base = |seq: usize, pos: u64| -> Result<u8> {
+        let mut v = Vec::new();
+        f.fetch(&hap1.fai.entries[seq], pos, pos + 1, &mut v)?;
+        // VCF has no other letters
+        let b = v.first().map_or(b'N', |b| b.to_ascii_uppercase());
+        Ok(if is_acgt(b) { b } else { b'N' })
+    };
+    let name = |seq: usize| String::from_utf8_lossy(&hap1.fai.entries[seq].name).into_owned();
+    let int = |x: u64| i32::try_from(x).context("a position is over 2^31, which VCF cannot hold");
+    let mut out = Vec::new();
+    let mut n = 0;
+    for e in events {
+        match e {
+            Event::Inversion { seq, start, end, h2 } => {
+                // POS is the base before (an inversion has a block before it)
+                let pos = start.saturating_sub(1);
+                let mut r = Record::new();
+                r.set_pos(ids[*seq], pos + 1);
+                r.set_alleles(&[base(*seq, pos)?], &[b"<INV>"])?;
+                r.info_str(k.kind, b"INV")?;
+                r.info_int(k.end, int(*end)?);
+                r.info_int(k.len, int(end - start)?);
+                r.info_str(k.name, &hap2.fai.entries[h2.0].name)?;
+                r.info_int(k.pos, int(h2.1 + 1)?);
+                out.push(((*seq, pos + 1), r));
+            }
+            Event::Join { a, b, h2 } => {
+                n += 1;
+                for (i, (here, there)) in [(a, b), (b, a)].into_iter().enumerate() {
+                    let rf = base(here.seq, here.pos)?;
+                    let mut r = Record::new();
+                    r.set_pos(ids[here.seq], here.pos + 1);
+                    r.add_id(format!("bnd{n}_{}", i + 1).as_bytes())?;
+                    r.set_alleles(&[rf], &[layout::breakend(*here, *there, &name(there.seq), rf).as_bytes()])?;
+                    r.info_str(k.kind, b"BND")?;
+                    r.info_str(k.mate, format!("bnd{n}_{}", 2 - i).as_bytes())?;
+                    r.info_str(k.name, &hap2.fai.entries[h2.0].name)?;
+                    r.info_int(k.pos, int(h2.1 + 1)?);
+                    out.push(((here.seq, here.pos + 1), r));
+                }
+            }
+        }
+    }
+    for (_, r) in &mut out {
+        r.set_format(&[k.gt]);
+        r.gt(&[Some(0), Some(1)], true);
+    }
+    out.sort_by_key(|x| x.0);
+    Ok(out)
 }
 
 /// The counts in the reads for every block, and the reads' depth.
-fn look_up(kept: &[Piece], hap1: &Indexed, hap2: &Indexed, reads: &Reads, threads: usize, pool: &rayon::ThreadPool) -> Result<(Vec<support::Block>, Depth)> {
+fn look_up(kept: &[Allelic], hap1: &Indexed, hap2: &Indexed, reads: &Reads, threads: usize, pool: &rayon::ThreadPool) -> Result<(Vec<support::Block>, Depth)> {
     let mut l = reads.lookup(threads);
     for part in batches(kept, 256 << 20) {
         let found: Vec<support::Kmers> = pool.install(|| {
             part.par_iter()
                 .map_init(
-                    || Ok::<_, anyhow::Error>(Fetch { hap1: hap1.fetcher()?, hap2: hap2.fetcher()? }),
+                    || Fetch::new(hap1, hap2),
                     |f, p| {
                         let f = f.as_mut().map_err(|e| anyhow::anyhow!("{e:#}"))?;
                         let (t, q, edits) = block_edits(p, hap1, hap2, f)?;
@@ -580,7 +832,7 @@ fn look_up(kept: &[Piece], hap1: &Indexed, hap2: &Indexed, reads: &Reads, thread
 }
 
 /// Runs of `pieces` of at most `bases` bases each (or one piece).
-fn batches(pieces: &[Piece], bases: u64) -> impl Iterator<Item = &[Piece]> {
+fn batches(pieces: &[Allelic], bases: u64) -> impl Iterator<Item = &[Allelic]> {
     let mut rest = pieces;
     std::iter::from_fn(move || {
         let mut sum = 0;

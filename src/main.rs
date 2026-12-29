@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use mmhap::{compare, paftools, support};
+use mmhap::{align, compare, layout, paftools, support};
 use mmio::log::{fmt, step, warn};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -26,24 +26,33 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// SNPs and indels from an alignment of haplotype 2 with haplotype 1
+    /// The differences between two haplotypes: SNPs, indels, structural variants, identical tracts
     #[command(after_help = CALL_HELP)]
     Call(CallArgs),
 }
 
 const CALL_HELP: &str = "\
 Examples:
-  minimap2 -cx asm5 --cs hap1.fa hap2.fa > aln.paf      # or: mmat align -F pafx hap2.fa hap1.fa
+  mmhap call hap1.fa hap2.fa -o birch                   # aligned here, by mmat
+  mmhap call --reads reads.ktab hap1.fa hap2.fa -o birch
+  minimap2 -cx asm5 --cs hap1.fa hap2.fa > aln.paf      # or an alignment of your own
   mmhap call --paf aln.paf hap1.fa hap2.fa -o birch
   mmhap call --paftools --paf aln.paf -f hap1.fa -s birch > birch.vcf
 
-The PAF needs each alignment's path: cg:Z: with = and X, or cs:Z:. The allelic alignments are
-picked one to one, by chain score (mmat net), so each base of either haplotype is compared once.
+A PAF needs each alignment's path: cg:Z: with = and X, or cs:Z:. The allelic alignments are
+picked one to one, by chain score (mmat net), so each base of either haplotype is compared once,
+and neighbours are joined over an insertion or deletion between them.
 
-Writes PREFIX.vcf.gz (on haplotype 1's coordinates, indels left-aligned, GT 0|1),
-PREFIX.windows.tsv, PREFIX.blocks.tsv and PREFIX.summary.tsv. Rates are per callable base: a base
-of haplotype 1 aligned with one of haplotype 2, both A, C, G or T. Tables count from 0, ends
-excluded; the VCF from 1. Index the VCF with `tabix -p vcf`.
+Writes, on haplotype 1's coordinates:
+  PREFIX.vcf.gz             SNPs, indels, <INV> and breakends, GT 0|1 (`tabix -p vcf` indexes it)
+  PREFIX.windows.tsv        callable bases and differences per window
+  PREFIX.blocks.tsv         the allelic blocks
+  PREFIX.pairs.tsv          the sequences of the haplotypes that pair up, and those that do not
+  PREFIX.tracts.bed         long stretches where the haplotypes are the same
+  PREFIX.insertions.tsv.gz  insertions and deletions of 50 bases or more, with their sequence
+  PREFIX.summary.tsv        the genome's totals
+Rates are per callable base: a base of haplotype 1 aligned with one of haplotype 2, both A, C, G or
+T. Tables count from 0, ends excluded; the VCF from 1.
 
 --reads TABLE looks up a k-mer of each allele in the reads' k-mer table. KC1 and KC2 are the counts.
 FILTER is PASS where each allele is there once, unseen where one is not in the reads, multi where
@@ -62,9 +71,9 @@ struct CallArgs {
     #[arg(required_unless_present = "paftools", conflicts_with = "paftools")]
     hap2: Option<PathBuf>,
     /// The alignment, haplotype 2 (query) against haplotype 1 (target): PAF, plain or compressed;
-    /// `-` for stdin
-    #[arg(long, value_name = "PAF")]
-    paf: PathBuf,
+    /// `-` for stdin [default: aligned here, by mmat]
+    #[arg(long, value_name = "PAF", required_if_eq("paftools", "true"))]
+    paf: Option<PathBuf>,
     /// K-mer table of the reads (FastK or mmkt, .ktab): checks that both alleles are in them
     #[arg(long, value_name = "KTAB", conflicts_with = "paftools")]
     reads: Option<PathBuf>,
@@ -74,6 +83,9 @@ struct CallArgs {
     /// Window length in windows.tsv
     #[arg(short = 'W', long, value_name = "BP", default_value_t = 100_000, value_parser = clap::value_parser!(u64).range(1..), conflicts_with = "paftools")]
     window: u64,
+    /// Shortest identical tract in tracts.bed
+    #[arg(short = 't', long, value_name = "BP", default_value_t = 1_000_000, value_parser = clap::value_parser!(u64).range(1..), conflicts_with = "paftools")]
+    min_tract: u64,
     /// Sample name in the VCF
     #[arg(short = 's', long, value_name = "NAME", default_value = "sample")]
     sample: String,
@@ -110,7 +122,7 @@ impl CallArgs {
         match &self.output {
             None => vec![],
             Some(p) if self.paftools => vec![p.clone()],
-            Some(p) => ["vcf.gz", "windows.tsv", "blocks.tsv", "summary.tsv"]
+            Some(p) => ["vcf.gz", "windows.tsv", "blocks.tsv", "summary.tsv", "pairs.tsv", "tracts.bed", "insertions.tsv.gz"]
                 .iter()
                 .map(|x| {
                     let mut o = p.clone().into_os_string();
@@ -142,7 +154,8 @@ fn call_paftools(a: &CallArgs, threads: usize) -> Result<()> {
         sample: a.sample.clone(),
     };
     let reference = a.reference.as_deref().map(|f| open_fasta(f, threads)).transpose()?;
-    let input = paftools::Input::read(&a.paf, threads, &opts)?;
+    let paf = a.paf.as_ref().context("--paftools needs --paf")?;
+    let input = paftools::Input::read(paf, threads, &opts)?;
     step!("read {} alignments", fmt::count(input.read));
     let out: Box<dyn Write> = match &a.output {
         Some(p) => Box::new(std::fs::File::create(p).with_context(|| format!("cannot create {}", p.display()))?),
@@ -163,23 +176,40 @@ fn call(a: &CallArgs, threads: usize, prov: &mmio::Provenance) -> Result<()> {
         return call_paftools(a, threads);
     }
     let (Some(h1), Some(h2)) = (&a.hap1, &a.hap2) else { bail!("give both haplotypes") };
-    let [vcf, windows, blocks, summary] = &a.outputs()[..] else { bail!("give an output prefix (-o)") };
+    let [vcf, windows, blocks, summary, pairs, tracts, insertions] = &a.outputs()[..] else { bail!("give an output prefix (-o)") };
     let (hap1, hap2) = (open_fasta(h1, threads)?, open_fasta(h2, threads)?);
-    let alns = compare::read_paf(&a.paf, &hap1, &hap2, threads)?;
-    step!("read {} alignments", fmt::count(alns.len() as u64));
-    let opts = compare::Options { window: a.window, sample: a.sample.clone(), threads, ..Default::default() };
-    let out = compare::Outputs { vcf, provenance: prov.wanted(Some(vcf)).then(|| prov.vcf_line()) };
-    let reads = a.reads.as_deref().map(support::Reads::open).transpose()?;
-    let c = compare::compare(alns, &hap1, &hap2, reads.as_ref(), &opts, &out)?;
-    let head = |p: &Path| if prov.wanted(Some(p)) { prov.table_line() } else { String::new() };
-    for (p, table) in
-        [(windows, c.windows_table(&hap1, a.window)), (blocks, c.blocks_table(&hap1, &hap2)), (summary, c.summary.table())]
-    {
-        let mut h = head(p);
+    let alns = match &a.paf {
+        Some(paf) => compare::read_paf(paf, &hap1, &hap2, threads)?,
+        None => align::align((h1, &hap1), (h2, &hap2), threads)?,
+    };
+    step!("{} {} alignments", if a.paf.is_some() { "read" } else { "made" }, fmt::count(alns.len() as u64));
+    let opts = compare::Options { window: a.window, sample: a.sample.clone(), threads, tracts: layout::TractOptions { min_len: a.min_tract, ..Default::default() }, ..Default::default() };
+    let head = |p: &Path| {
+        let mut h = if prov.wanted(Some(p)) { prov.table_line() } else { String::new() };
         if !h.is_empty() && !h.ends_with('\n') {
             h.push('\n');
         }
-        std::fs::write(p, h + &table).with_context(|| format!("cannot write {}", p.display()))?;
+        h
+    };
+    let file = std::fs::File::create(insertions).with_context(|| format!("cannot create {}", insertions.display()))?;
+    let mut table = mmio::bgzf::ParWriter::new(file, threads, 6);
+    let out = compare::Outputs {
+        vcf,
+        provenance: prov.wanted(Some(vcf)).then(|| prov.vcf_line()),
+        insertions: Some((Box::new(&mut table), head(insertions))),
+    };
+    let reads = a.reads.as_deref().map(support::Reads::open).transpose()?;
+    let c = compare::compare(alns, &hap1, &hap2, reads.as_ref(), &opts, out)?;
+    table.finish().with_context(|| format!("cannot write {}", insertions.display()))?;
+    let tables = [
+        (windows, c.windows_table(&hap1, a.window)),
+        (blocks, c.blocks_table(&hap1, &hap2)),
+        (summary, c.summary.table()),
+        (pairs, c.pairs.table(&hap1, &hap2)),
+        (tracts, layout::tracts_table(&c.tracts, &hap1, &hap2)),
+    ];
+    for (p, table) in tables {
+        std::fs::write(p, head(p) + &table).with_context(|| format!("cannot write {}", p.display()))?;
     }
     let (s, n) = (&c.summary, &c.summary.n);
     let of = |a: u64, b: u64| if b == 0 { 0.0 } else { a as f64 / b as f64 };
@@ -198,6 +228,18 @@ fn call(a: &CallArgs, threads: usize, prov: &mmio::Provenance) -> Result<()> {
         fmt::count(n.deletions),
         fmt::count(n.complex)
     );
+    step!(
+        "{} insertions and deletions of 50 bases or more, {} inversions, {} joins of two sequences",
+        fmt::count(s.ins_sizes[3..].iter().chain(&s.del_sizes[3..]).sum()),
+        fmt::count(s.inversions),
+        fmt::count(s.joins)
+    );
+    step!(
+        "{} identical tracts of {} bases or more: {:.1}% of haplotype 1's aligned bases",
+        fmt::count(s.tracts),
+        fmt::count(s.tract_min),
+        100.0 * of(s.tract_bases, s.hap1_aligned)
+    );
     if let Some((k, d)) = s.reads {
         let pc = |a: u64| 100.0 * of(a, n.snps);
         let [yes, unseen, multi, unknown] = n.reads.snps;
@@ -215,7 +257,7 @@ fn call(a: &CallArgs, threads: usize, prov: &mmio::Provenance) -> Result<()> {
             fmt::count(s.at_edge)
         );
     }
-    step!("wrote {}, and windows.tsv, blocks.tsv and summary.tsv beside it", vcf.display());
+    step!("wrote {}, and the tables beside it", vcf.display());
     Ok(())
 }
 
@@ -225,7 +267,7 @@ fn main() {
     let threads = a.threads.filter(|&n| n > 0).unwrap_or_else(mmio::default_threads);
     // a table may be named without its extension
     let ktab = a.reads.as_ref().map(|p| if p.extension().is_some_and(|x| x == "ktab") { p.clone() } else { PathBuf::from(format!("{}.ktab", p.display())) });
-    let inputs: Vec<PathBuf> = [Some(&a.paf), a.hap1.as_ref(), a.hap2.as_ref(), a.reference.as_ref(), ktab.as_ref()].into_iter().flatten().cloned().collect();
+    let inputs: Vec<PathBuf> = [a.paf.as_ref(), a.hap1.as_ref(), a.hap2.as_ref(), a.reference.as_ref(), ktab.as_ref()].into_iter().flatten().cloned().collect();
     let outputs = a.outputs();
     if let Err(e) = check_outputs(&inputs, outputs.iter().map(|p| p.as_path()).chain(cli.log.file())) {
         eprintln!("mmhap: error: {e}");

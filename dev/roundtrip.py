@@ -35,11 +35,17 @@ recs = collections.defaultdict(list)
 last, order = None, 0
 kinds = collections.Counter()
 seen = {}
+others = collections.Counter()
 for l in gzip.open(f"{prefix}.vcf.gz", "rt"):
     if l[0] == "#":
         continue
     c, pos, _, r, a, _, _, info, _, gt = l.rstrip("\n").split("\t")
     i = dict(x.split("=") for x in info.split(";"))
+    if i.get("SVTYPE") in ("INV", "BND"):
+        others[i["SVTYPE"]] += 1
+        order += c == seen.get("c") and int(pos) - 1 < seen["p"]
+        seen = {"c": c, "p": int(pos) - 1}
+        continue
     pos = int(pos) - 1
     order += c == seen.get("c") and pos < seen["p"]
     seen = {"c": c, "p": pos}
@@ -96,6 +102,7 @@ for r in table("windows"):
     for k in ("callable", "snps", "insertions", "deletions", "complex"):
         w[k] += int(r[k])
 wrong = [k for k in ("snps", "insertions", "deletions", "complex") if not kinds[k] == w[k] == int(s[k])]
+wrong += ["inversions"] if others["INV"] != int(s["inversions"]) or others["BND"] != 2 * int(s["breakend_pairs"]) else []
 wrong += ["callable"] if not call == w["callable"] == int(s["callable_bases"]) else []
 print(f"{s['blocks']} blocks, {bases} haplotype 2 bases: {bad} blocks wrong; {sum(kinds.values())} records {dict(kinds)}: "
       f"{badpos} with a wrong H2POS, {order} out of order, {len(recs)} blocks unknown; tables that disagree: {wrong or 'none'}")

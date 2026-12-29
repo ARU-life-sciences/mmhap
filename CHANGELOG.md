@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `mmhap call hap1 hap2`: aligns the haplotypes itself, with mmat; `--paf` is optional.
+- Neighbouring blocks are joined over the insertion or deletion between them.
+- Structural variants in the VCF: `SVTYPE` and `SVLEN` on insertions and deletions of 50 bases or more, `<INV>`,
+  and breakends where haplotype 2 joins two chromosomes of haplotype 1.
+- `PREFIX.insertions.tsv.gz` (both alleles' places, target-site duplication, flank identity, sequence),
+  `PREFIX.pairs.tsv` (which sequences pair up) and `PREFIX.tracts.bed` (long identical stretches, `--min-tract`).
 - `mmhap call --paf ALN hap1 hap2 -o PREFIX`: SNPs and indels between two haplotypes from a PAF (`cg:Z:` with
   `=` and `X`, or `cs:Z:`), along the one-to-one alignments `mmat net` keeps. Writes a VCF with indels
   left-aligned, and tables per window, per block and for the genome.

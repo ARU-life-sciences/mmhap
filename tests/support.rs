@@ -46,8 +46,8 @@ fn run(d: &Path, p: &Pair, genome: &HashMap<Kmer, u16>) -> (Comparison, String) 
     let alns = read_paf(&d.join("aln.paf"), &hap1, &hap2, 1).unwrap();
     let vcf = d.join("out.vcf");
     let reads = Reads::open(&d.join("reads")).unwrap();
-    let out = Outputs { vcf: &vcf, provenance: None };
-    let c = compare(alns, &hap1, &hap2, Some(&reads), &Options { threads: 2, ..Default::default() }, &out).unwrap();
+    let out = Outputs { vcf: &vcf, provenance: None, insertions: None };
+    let c = compare(alns, &hap1, &hap2, Some(&reads), &Options { threads: 2, ..Default::default() }, out).unwrap();
     (c, std::fs::read_to_string(vcf).unwrap())
 }
 
