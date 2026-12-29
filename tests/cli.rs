@@ -52,6 +52,55 @@ fn call_writes_four_files() {
     assert!(std::fs::read(format!("{p}.vcf.gz")).unwrap().starts_with(&[0x1f, 0x8b]));
 }
 
+/// The index gives, for any region, the records that a scan of the VCF gives.
+#[test]
+fn the_vcf_is_indexed() {
+    use mmbt::tabix::{Query, open_index};
+    use mmhap::compare::index_vcf;
+    let p = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli_index");
+    let vcf = p.with_extension("vcf.gz");
+    let (tbi, csi) = (p.with_extension("vcf.gz.tbi"), p.with_extension("vcf.gz.csi"));
+    // an index an earlier run left, which htslib would read first
+    std::fs::write(&csi, "old").unwrap();
+    let o = mmhap(&["call", "--paf", "aln.paf.gz", "hap1.fa.gz", "hap2.fa.gz", "-o", p.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert!(tbi.exists() && !csi.exists());
+    let data = std::fs::read(&vcf).unwrap();
+    let mut all = String::new();
+    std::io::Read::read_to_string(&mut mmft::io::input::open(&vcf, 1).unwrap().0, &mut all).unwrap();
+    let records: Vec<(&str, u64, u64, &str)> = all
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let pos: u64 = f[1].parse().unwrap();
+            let end = f[7].split(';').find_map(|x| x.strip_prefix("END=")).map_or(pos + f[3].len() as u64 - 1, |e| e.parse().unwrap());
+            (f[0], pos, end, l)
+        })
+        .collect();
+    assert!(records.len() > 2800);
+    let check = |found_some: &mut usize| {
+        let (index, _) = open_index(&vcf).unwrap();
+        let mut q = Query::new(&data, &index, "vcf");
+        for i in 0..200 {
+            let (seq, pos, ..) = records[i * 7919 % records.len()];
+            let (from, to) = (pos.saturating_sub(i as u64 * 40).max(1), pos + i as u64 * 60);
+            let mut out = vec![];
+            q.region(&format!("{seq}:{from}-{to}"), &mut out).unwrap();
+            let want: Vec<&str> = records.iter().filter(|r| r.0 == seq && r.1 <= to && r.2 >= from).map(|r| r.3).collect();
+            assert_eq!(text(&out).lines().collect::<Vec<_>>(), want, "{seq}:{from}-{to}");
+            *found_some += usize::from(!want.is_empty());
+        }
+    };
+    let mut n = 0;
+    check(&mut n);
+    // a longer sequence than a .tbi can hold
+    assert_eq!(index_vcf(&vcf, (1 << 29) + 1, 2).unwrap(), csi);
+    assert!(csi.exists() && !tbi.exists());
+    check(&mut n);
+    assert_eq!(n, 400);
+}
+
 #[test]
 fn paftools_to_stdout() {
     let o = mmhap(&["call", "--quiet", "--paftools", "--paf", "aln.paf.gz"]);

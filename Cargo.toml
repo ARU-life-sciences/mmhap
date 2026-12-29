@@ -27,8 +27,10 @@ mmat = { version = "0.4.0", default-features = false }
 # blocks are called on all threads
 rayon = "1.10"
 mmkt = { version = "0.6.0", default-features = false }
-# VCF writing and normalisation; a path until 0.1.0 is on crates.io
-mmvt = { path = "../mmvt", default-features = false }
+# VCF writing and normalisation
+mmvt = { version = "0.1.0", default-features = false }
+# the VCF's index
+mmbt = { version = "0.4.0", default-features = false }
 
 [build-dependencies]
 # the git commit, for the provenance record

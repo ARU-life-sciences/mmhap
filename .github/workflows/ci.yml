@@ -37,10 +37,6 @@ jobs:
           - { name: macos intel, os: macos-15-intel }
     steps:
       - uses: actions/checkout@v4
-      # a path dependency until mmvt 0.1.0 is on crates.io
-      - name: mmvt
-        shell: bash
-        run: git clone --depth 1 https://github.com/ARU-life-sciences/mmvt ../mmvt
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Test
@@ -52,10 +48,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      # a path dependency until mmvt 0.1.0 is on crates.io
-      - name: mmvt
-        shell: bash
-        run: git clone --depth 1 https://github.com/ARU-life-sciences/mmvt ../mmvt
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Library without default features
@@ -69,10 +61,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      # a path dependency until mmvt 0.1.0 is on crates.io
-      - name: mmvt
-        shell: bash
-        run: git clone --depth 1 https://github.com/ARU-life-sciences/mmvt ../mmvt
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.91"

@@ -7,13 +7,10 @@ checks alleles against the reads' k-mers, and can call as minimap2's `paftools.j
 
 ## Install
 
-mmhap is not on crates.io. Building needs Rust 1.91 or later, on Linux or macOS, with
-[mmvt](https://github.com/ARU-life-sciences/mmvt) checked out beside it:
+mmhap is not on crates.io. Building needs Rust 1.91 or later, on Linux or macOS:
 
 ```sh
-git clone https://github.com/ARU-life-sciences/mmvt
-git clone https://github.com/ARU-life-sciences/mmhap
-cargo install --path mmhap
+cargo install --git https://github.com/ARU-life-sciences/mmhap
 ```
 
 ## Usage
@@ -21,7 +18,7 @@ cargo install --path mmhap
 ```sh
 mmhap call hap1.fa.gz hap2.fa.gz -o birch                       # align, and call the differences
 mmhap call --reads reads.ktab hap1.fa.gz hap2.fa.gz -o birch    # and check them against the reads
-tabix -p vcf birch.vcf.gz                                       # index the VCF
+mmbt query birch.vcf.gz OZ260445.1:1-100000                     # the variants in a region (or tabix)
 
 minimap2 -cx asm5 --cs hap1.fa.gz hap2.fa.gz > aln.paf          # or bring your own alignment
 mmhap call --paf aln.paf hap1.fa.gz hap2.fa.gz -o birch
@@ -73,6 +70,7 @@ println!("{} SNPs in {} bases", c.summary.n.snps, c.summary.n.callable);
 `PREFIX.vcf.gz` is on haplotype 1's coordinates, with genotype `0|1`. Insertions and deletions of any
 length have their sequence in REF and ALT, and `SVTYPE` and `SVLEN` from 50 bases. Inversions are
 `<INV>`. Breakends (`BND`) are places where haplotype 2 joins two chromosomes of haplotype 1.
+Its index is `PREFIX.vcf.gz.tbi`, or `.csi` where a sequence of haplotype 1 is longer than 512 Mb.
 
 | INFO | Meaning |
 |---|---|
@@ -148,7 +146,7 @@ The scripts are in [`dev/`](dev/README.md).
 - [minimap2](https://github.com/lh3/minimap2) and its `paftools.js`: Li (2018),
   [doi:10.1093/bioinformatics/bty191](https://doi.org/10.1093/bioinformatics/bty191).
 - [mmat](https://github.com/ARU-life-sciences/mmat): genome alignment, and the one-to-one net.
-- [mmvt](https://github.com/ARU-life-sciences/mmvt): VCF writing.
+- [mmvt](https://github.com/ARU-life-sciences/mmvt): VCF writing. [mmbt](https://github.com/ARU-life-sciences/mmbt): its index, and `mmbt query`.
 - [mmft](https://github.com/ARU-life-sciences/mmft): FASTA reading.
 
 ## Licence

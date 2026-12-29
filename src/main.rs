@@ -44,7 +44,8 @@ picked one to one, by chain score (mmat net), so each base of either haplotype i
 and neighbours are joined over an insertion or deletion between them.
 
 Writes, on haplotype 1's coordinates:
-  PREFIX.vcf.gz             SNPs, indels, <INV> and breakends, GT 0|1 (`tabix -p vcf` indexes it)
+  PREFIX.vcf.gz             SNPs, indels, <INV> and breakends, GT 0|1
+  PREFIX.vcf.gz.tbi         its index (.csi where a sequence is over 512 Mb), as tabix makes
   PREFIX.windows.tsv        callable bases and differences per window
   PREFIX.blocks.tsv         the allelic blocks
   PREFIX.pairs.tsv          the sequences of the haplotypes that pair up, and those that do not
@@ -201,6 +202,8 @@ fn call(a: &CallArgs, threads: usize, prov: &mmio::Provenance) -> Result<()> {
     let reads = a.reads.as_deref().map(support::Reads::open).transpose()?;
     let c = compare::compare(alns, &hap1, &hap2, reads.as_ref(), &opts, out)?;
     table.finish().with_context(|| format!("cannot write {}", insertions.display()))?;
+    let longest = hap1.fai.entries.iter().map(|e| e.len).max().unwrap_or(0);
+    compare::index_vcf(vcf, longest, threads)?;
     let tables = [
         (windows, c.windows_table(&hap1, a.window)),
         (blocks, c.blocks_table(&hap1, &hap2)),
@@ -257,7 +260,7 @@ fn call(a: &CallArgs, threads: usize, prov: &mmio::Provenance) -> Result<()> {
             fmt::count(s.at_edge)
         );
     }
-    step!("wrote {}, and the tables beside it", vcf.display());
+    step!("wrote {}, its index, and the tables beside it", vcf.display());
     Ok(())
 }
 

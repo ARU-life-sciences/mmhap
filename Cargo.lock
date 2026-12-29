@@ -312,9 +312,9 @@ dependencies = [
 
 [[package]]
 name = "libdeflater"
-version = "1.27.1"
+version = "1.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5820a4ffd7233da18345b0e2e3566baaf126e05ca6a373036dd21299427ef6c9"
+checksum = "0cbb8285d2e2bd4b8d4155840ae81929354b4ba0d7b3c272c84761ffa2141e1f"
 dependencies = [
  "libdeflate-sys",
 ]
@@ -376,6 +376,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mmbt"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7cd37be6eeec1c989dc8de2c642898cbc6b8e0618d6d2937ea2715426360442"
+dependencies = [
+ "anyhow",
+ "itoa",
+ "libdeflater",
+ "memchr",
+ "memmap2",
+ "mm-io",
+ "mmft",
+]
+
+[[package]]
 name = "mmft"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -399,6 +414,7 @@ dependencies = [
  "clap",
  "mm-io",
  "mmat",
+ "mmbt",
  "mmft",
  "mmkt",
  "mmvt",
@@ -437,6 +453,8 @@ dependencies = [
 [[package]]
 name = "mmvt"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fce70d7f8a4af89066c85a4e7d95eb3d2d09168293bb3ae1c4a3e40c024801cb"
 dependencies = [
  "anyhow",
  "itoa",

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `mmhap call` indexes its VCF: `PREFIX.vcf.gz.tbi`, as `tabix -p vcf` writes, or `.csi` where a sequence of
+  haplotype 1 is longer than 512 Mb (`compare::index_vcf` in the library).
 - `mmhap call hap1 hap2`: aligns the haplotypes itself, with mmat; `--paf` is optional.
 - Neighbouring blocks are joined over the insertion or deletion between them.
 - Structural variants in the VCF: `SVTYPE` and `SVLEN` on insertions and deletions of 50 bases or more, `<INV>`,

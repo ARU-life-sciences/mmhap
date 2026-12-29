@@ -19,7 +19,7 @@ use mmvt::{Header, Number, Record, Type, Writer, WriterOpts};
 use rayon::prelude::*;
 use std::io::Write;
 use std::ops::AddAssign;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -540,6 +540,33 @@ fn insertion_row(
 fn writable(e: &Edit, t: &[u8], q: &[u8]) -> bool {
     let from = e.t.saturating_sub(1);
     t[from..e.t + e.tl].iter().chain(&q[e.q..e.q + e.ql]).all(|&b| is_acgt(b) || b == b'N')
+}
+
+/// Indexes the VCF [`compare`] wrote, as `tabix -p vcf` does, and gives the
+/// index's path: `VCF.tbi`, or `VCF.csi` (as `tabix -C`) where haplotype 1 has
+/// a sequence longer than the 2^29 bases a `.tbi` can hold. An index of the
+/// other kind, left by an earlier run, is removed: htslib might read it.
+pub fn index_vcf(vcf: &Path, longest: u64, threads: usize) -> Result<PathBuf> {
+    use mmbt::tabix::{self, Format, IndexOpts, Preset};
+    let csi = longest > 1 << 29;
+    let mut opts = IndexOpts::new(Preset::Vcf);
+    opts.threads = threads;
+    if csi {
+        opts.format = Format::Csi;
+    }
+    let path = |ext: &str| {
+        let mut p = vcf.as_os_str().to_owned();
+        p.push(ext);
+        PathBuf::from(p)
+    };
+    let (to, other) = if csi { (path(".csi"), path(".tbi")) } else { (path(".tbi"), path(".csi")) };
+    let progress = mmio::log::progress("indexing", None, mmio::log::Unit::Bytes);
+    let (index, _) = tabix::build(vcf, &opts, &progress).with_context(|| format!("cannot index {}", vcf.display()))?;
+    index.write(&to, threads)?;
+    match std::fs::remove_file(&other) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).with_context(|| format!("cannot remove the old index {}", other.display())),
+        _ => Ok(to),
+    }
 }
 
 /// Where the outputs go.
