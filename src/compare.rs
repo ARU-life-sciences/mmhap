@@ -8,6 +8,7 @@
 //! identical.
 
 use crate::call::{self, Edit, Kind, is_acgt};
+use crate::support::{self, Depth, Reads, Verdict};
 use anyhow::{Context, Result, bail};
 use mmat::net::{NetOptions, Piece, net};
 use mmat::{Alignment, Span};
@@ -90,6 +91,20 @@ pub struct Tally {
     pub insertions: u64,
     pub deletions: u64,
     pub complex: u64,
+    pub reads: ReadTally,
+}
+
+/// What the reads' k-mers say ([`crate::support`]), if there are any.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadTally {
+    /// SNPs, by verdict: confirmed, unseen, multi, unknown
+    pub snps: [u64; 4],
+    /// the same for indels and complex variants
+    pub indels: [u64; 4],
+    /// k-mers looked up that both haplotypes have, and those of them on each
+    /// haplotype once
+    pub shared: u64,
+    pub shared_once: u64,
 }
 
 impl AddAssign for Tally {
@@ -99,6 +114,11 @@ impl AddAssign for Tally {
         self.insertions += o.insertions;
         self.deletions += o.deletions;
         self.complex += o.complex;
+        let (a, b) = (&mut self.reads, o.reads);
+        a.snps.iter_mut().zip(b.snps).for_each(|(a, b)| *a += b);
+        a.indels.iter_mut().zip(b.indels).for_each(|(a, b)| *a += b);
+        a.shared += b.shared;
+        a.shared_once += b.shared_once;
     }
 }
 
@@ -127,6 +147,27 @@ pub struct Summary {
     /// indels at the start of their block that `bcftools norm` would move
     /// left out of it
     pub at_edge: u64,
+    /// the k-mers' length and the reads' depth, if there are reads
+    pub reads: Option<(usize, Depth)>,
+}
+
+/// The names of the verdicts, in [`ReadTally`]'s order.
+pub const VERDICTS: [&str; 4] = ["confirmed", "unseen", "multi", "unknown"];
+
+impl ReadTally {
+    /// Confirmed SNPs per kb of the callable sequence that is there once in
+    /// each haplotype, as far as the shared k-mers show it.
+    fn per_kb(&self, callable: u64) -> String {
+        let once = callable as f64 * self.shared_once as f64 / self.shared.max(1) as f64;
+        if once == 0.0 { "NA".into() } else { format!("{:.4}", self.snps[0] as f64 * 1000.0 / once) }
+    }
+
+    const HEADER: &str = "\tsnps_confirmed\tsnps_unseen\tsnps_multi\tsnps_unknown\tshared_kmers\tshared_kmers_single_copy";
+
+    fn cells(&self) -> String {
+        let [a, b, c, d] = self.snps;
+        format!("\t{a}\t{b}\t{c}\t{d}\t{}\t{}", self.shared, self.shared_once)
+    }
 }
 
 fn per_kb(n: u64, callable: u64) -> String {
@@ -176,6 +217,19 @@ impl Summary {
         row("complex", n.complex.to_string());
         row("indels_held_at_block_start", self.at_edge.to_string());
         row("indels_left_out_ambiguous", self.ambiguous.to_string());
+        if let Some((k, d)) = self.reads {
+            let r = &n.reads;
+            row("kmer_length", k.to_string());
+            row("kmer_depth_one_copy", format!("{:.1}", d.one));
+            for (name, v) in [("snps", r.snps), ("indels", r.indels)] {
+                for (verdict, v) in VERDICTS.iter().zip(v) {
+                    row(&format!("{name}_{verdict}"), v.to_string());
+                }
+            }
+            row("shared_kmers", r.shared.to_string());
+            row("shared_kmers_single_copy", r.shared_once.to_string());
+            row("snps_per_kb_single_copy", r.per_kb(n.callable));
+        }
         o
     }
 
@@ -238,7 +292,9 @@ fn revcomp(s: &mut [u8]) {
     }
 }
 
-fn call_block(p: &Piece, id: usize, hap1: &Indexed, hap2: &Indexed, f: &mut Fetch, window: u64) -> Result<Called> {
+/// A block's two stretches, haplotype 2's on haplotype 1's strand, and the
+/// differences between them.
+fn block_edits(p: &Piece, hap1: &Indexed, hap2: &Indexed, f: &mut Fetch) -> Result<(Vec<u8>, Vec<u8>, Vec<Edit>)> {
     let a = &p.aln;
     let (te, qe) = (&hap1.fai.entries[a.target.seq], &hap2.fai.entries[a.query.seq]);
     let (mut t, mut q) = (Vec::new(), Vec::new());
@@ -263,7 +319,20 @@ fn call_block(p: &Piece, id: usize, hap1: &Indexed, hap2: &Indexed, f: &mut Fetc
     };
     let path = a.path().context("an alignment has no path")?;
     let edits = call::edits(&t, &q, path).with_context(at)?;
+    Ok((t, q, edits))
+}
 
+fn call_block(
+    p: &Piece,
+    id: usize,
+    hap1: &Indexed,
+    hap2: &Indexed,
+    f: &mut Fetch,
+    window: u64,
+    reads: Option<(&support::Block, Depth)>,
+) -> Result<Called> {
+    let a = &p.aln;
+    let (t, q, edits) = block_edits(p, hap1, hap2, f)?;
     let t0 = a.target.start;
     let first = (t0 / window) as usize;
     let mut windows = vec![Tally::default(); ((a.target.end.max(t0 + 1) - 1) / window) as usize - first + 1];
@@ -279,7 +348,8 @@ fn call_block(p: &Piece, id: usize, hap1: &Indexed, hap2: &Indexed, f: &mut Fetc
         }
     };
     let mut i = 0;
-    for e in &edits {
+    let verdict = |n: usize| reads.map(|(b, d)| d.verdict(b.alleles[n]) as usize);
+    for (n, e) in edits.iter().enumerate() {
         same(i, e.t, &mut windows);
         i = e.t + e.tl;
         let w = &mut windows[win(e.t.min(t.len() - 1))];
@@ -289,6 +359,9 @@ fn call_block(p: &Piece, id: usize, hap1: &Indexed, hap2: &Indexed, f: &mut Fetc
             Kind::Snp => {
                 w.callable += 1;
                 w.snps += 1;
+                if let Some(v) = verdict(n) {
+                    w.reads.snps[v] += 1;
+                }
                 let (a, b) = (t[e.t], q[e.q]);
                 let c = class(a, b);
                 sum.classes[c] += 1;
@@ -305,6 +378,9 @@ fn call_block(p: &Piece, id: usize, hap1: &Indexed, hap2: &Indexed, f: &mut Fetc
                     continue;
                 }
                 sum.at_edge += u64::from(e.could_leave(&t, &q));
+                if let Some(v) = verdict(n) {
+                    w.reads.indels[v] += 1;
+                }
                 match k {
                     Kind::Insertion => {
                         w.insertions += 1;
@@ -322,6 +398,13 @@ fn call_block(p: &Piece, id: usize, hap1: &Indexed, hap2: &Indexed, f: &mut Fetc
         }
     }
     same(i, t.len(), &mut windows);
+    if let Some((b, d)) = reads {
+        for &(at, c) in &b.shared {
+            let r = &mut windows[win(at as usize)].reads;
+            r.shared += 1;
+            r.shared_once += u64::from(d.two_copies(c));
+        }
+    }
     for w in &windows {
         sum.n += *w;
     }
@@ -352,8 +435,9 @@ pub struct Comparison {
 }
 
 /// Calls the differences along the allelic ones of `alns`, writes the VCF,
-/// and gives the counts.
-pub fn compare(alns: Vec<Alignment>, hap1: &Indexed, hap2: &Indexed, opts: &Options, out: &Outputs) -> Result<Comparison> {
+/// and gives the counts. With the reads' k-mers, each difference is checked
+/// against them.
+pub fn compare(alns: Vec<Alignment>, hap1: &Indexed, hap2: &Indexed, reads: Option<&Reads>, opts: &Options, out: &Outputs) -> Result<Comparison> {
     if opts.window == 0 {
         bail!("windows must be at least 1 base long");
     }
@@ -369,6 +453,10 @@ pub fn compare(alns: Vec<Alignment>, hap1: &Indexed, hap2: &Indexed, opts: &Opti
     kept.sort_by_key(|p| (p.aln.target.seq, p.aln.target.start));
     sum.blocks = kept.len();
 
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(opts.threads).build()?;
+    let support = reads.map(|r| look_up(&kept, hap1, hap2, r, opts.threads, &pool)).transpose()?;
+    sum.reads = support.as_ref().zip(reads).map(|((_, d), r)| (r.k(), *d));
+
     let mut h = Header::new();
     if let Some(l) = &out.provenance {
         h.provenance(l)?;
@@ -379,6 +467,16 @@ pub fn compare(alns: Vec<Alignment>, hap1: &Indexed, hap2: &Indexed, opts: &Opti
     let k_pos = h.info("H2POS", Number::Count(1), Type::Integer, "Haplotype 2 position, from 1 on its forward strand, where the stretch aligned with ALT starts")?;
     let k_strand = h.info("H2STRAND", Number::Count(1), Type::String, "Strand of haplotype 2 that ALT is on")?;
     let k_block = h.info("BLOCK", Number::Count(1), Type::Integer, "Alignment block, a line of blocks.tsv")?;
+    let checks = match &support {
+        None => None,
+        Some((_, d)) => Some((
+            h.info("KC1", Number::Count(1), Type::Integer, "Times the reads hold haplotype 1's allele: the k-mer across it")?,
+            h.info("KC2", Number::Count(1), Type::Integer, "Times the reads hold haplotype 2's allele: the k-mer across it")?,
+            h.filter("unseen", &format!("An allele's k-mer is in the reads fewer than {:.1} times", d.least()))?,
+            h.filter("multi", &format!("An allele's k-mer is in the reads {:.1} times or more: over one copy", d.many()))?,
+            h.filter("nokmer", "No k-mer tells the alleles apart")?,
+        )),
+    };
     let gt = h.std_format("GT")?;
     h.sample(&opts.sample)?;
     // no reference: the records are normalised already, and normalising by the
@@ -388,7 +486,6 @@ pub fn compare(alns: Vec<Alignment>, hap1: &Indexed, hap2: &Indexed, opts: &Opti
 
     let mut windows: Vec<Vec<Tally>> = hap1.fai.entries.iter().map(|e| vec![Tally::default(); e.len.div_ceil(opts.window) as usize]).collect();
     let mut blocks = Vec::with_capacity(kept.len());
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(opts.threads).build()?;
     let (mut rec, mut alt) = (Record::new(), Vec::new());
     let mut id = 0;
     for contig in kept.chunk_by(|a, b| a.aln.target.seq == b.aln.target.seq) {
@@ -401,7 +498,8 @@ pub fn compare(alns: Vec<Alignment>, hap1: &Indexed, hap2: &Indexed, opts: &Opti
                         || Ok::<_, anyhow::Error>(Fetch { hap1: hap1.fetcher()?, hap2: hap2.fetcher()? }),
                         |f, (i, p)| {
                             let f = f.as_mut().map_err(|e| anyhow::anyhow!("{e:#}"))?;
-                            call_block(p, id + i + 1, hap1, hap2, f, opts.window)
+                            let r = support.as_ref().map(|(b, d)| (&b[id + i], *d));
+                            call_block(p, id + i + 1, hap1, hap2, f, opts.window, r)
                         },
                     )
                     .collect::<Result<_>>()
@@ -410,7 +508,7 @@ pub fn compare(alns: Vec<Alignment>, hap1: &Indexed, hap2: &Indexed, opts: &Opti
             for c in called {
                 let b = &c.block;
                 let name = &hap2.fai.entries[b.query.seq].name;
-                for e in &c.edits {
+                for (n, e) in c.edits.iter().enumerate() {
                     let kind = e.kind(&c.t, &c.q);
                     if kind == Kind::Unknown || (kind != Kind::Snp && !writable(e, &c.t, &c.q)) {
                         continue;
@@ -430,6 +528,20 @@ pub fn compare(alns: Vec<Alignment>, hap1: &Indexed, hap2: &Indexed, opts: &Opti
                     rec.info_int(k_pos, i32::try_from(q0 + 1).context("a haplotype 2 position is over 2^31, which VCF cannot hold")?);
                     rec.info_str(k_strand, if b.reverse { b"-" } else { b"+" })?;
                     rec.info_int(k_block, i32::try_from(b.id)?);
+                    if let (Some((k1, k2, unseen, multi, nokmer)), Some((s, d))) = (checks, &support) {
+                        let counts = s[b.id - 1].alleles[n];
+                        for (key, c) in [k1, k2].into_iter().zip(counts) {
+                            if let Some(c) = c {
+                                rec.info_int(key, c.into());
+                            }
+                        }
+                        match d.verdict(counts) {
+                            Verdict::Confirmed => rec.pass(),
+                            Verdict::Unseen => rec.add_filter(unseen),
+                            Verdict::Multi => rec.add_filter(multi),
+                            Verdict::Unknown => rec.add_filter(nokmer),
+                        }
+                    }
                     rec.set_format(&[gt]);
                     rec.gt(&[Some(0), Some(1)], true);
                     w.write(&rec)?;
@@ -444,6 +556,27 @@ pub fn compare(alns: Vec<Alignment>, hap1: &Indexed, hap2: &Indexed, opts: &Opti
     }
     sum.records = w.finish()?.records;
     Ok(Comparison { summary: sum, blocks, windows })
+}
+
+/// The counts in the reads for every block, and the reads' depth.
+fn look_up(kept: &[Piece], hap1: &Indexed, hap2: &Indexed, reads: &Reads, threads: usize, pool: &rayon::ThreadPool) -> Result<(Vec<support::Block>, Depth)> {
+    let mut l = reads.lookup(threads);
+    for part in batches(kept, 256 << 20) {
+        let found: Vec<support::Kmers> = pool.install(|| {
+            part.par_iter()
+                .map_init(
+                    || Ok::<_, anyhow::Error>(Fetch { hap1: hap1.fetcher()?, hap2: hap2.fetcher()? }),
+                    |f, p| {
+                        let f = f.as_mut().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+                        let (t, q, edits) = block_edits(p, hap1, hap2, f)?;
+                        reads.kmers(&t, &q, &edits, p.aln.target.start)
+                    },
+                )
+                .collect::<Result<_>>()
+        })?;
+        found.into_iter().try_for_each(|b| l.push(b))?;
+    }
+    l.finish()
 }
 
 /// Runs of `pieces` of at most `bases` bases each (or one piece).
@@ -465,20 +598,24 @@ fn batches(pieces: &[Piece], bases: u64) -> impl Iterator<Item = &[Piece]> {
 impl Comparison {
     /// `windows.tsv`, without its provenance line.
     pub fn windows_table(&self, hap1: &Indexed, window: u64) -> String {
-        let mut o = String::from("sequence\tstart\tend\tcallable\tsnps\tinsertions\tdeletions\tcomplex\tsnps_per_kb\n");
+        let mut o = String::from("sequence\tstart\tend\tcallable\tsnps\tinsertions\tdeletions\tcomplex\tsnps_per_kb");
+        let reads = self.summary.reads.is_some();
+        o += if reads { ReadTally::HEADER } else { "" };
+        o.push('\n');
         for (e, ws) in hap1.fai.entries.iter().zip(&self.windows) {
             let name = String::from_utf8_lossy(&e.name);
             for (i, n) in ws.iter().enumerate() {
                 let s = i as u64 * window;
                 o += &format!(
-                    "{name}\t{s}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    "{name}\t{s}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}\n",
                     (s + window).min(e.len),
                     n.callable,
                     n.snps,
                     n.insertions,
                     n.deletions,
                     n.complex,
-                    per_kb(n.snps, n.callable)
+                    per_kb(n.snps, n.callable),
+                    if reads { n.reads.cells() } else { String::new() }
                 );
             }
         }
@@ -487,12 +624,15 @@ impl Comparison {
 
     /// `blocks.tsv`, without its provenance line.
     pub fn blocks_table(&self, hap1: &Indexed, hap2: &Indexed) -> String {
-        let mut o = String::from("block\tsequence\tstart\tend\th2_sequence\th2_start\th2_end\tstrand\tchain\tcallable\tsnps\tinsertions\tdeletions\tcomplex\n");
+        let mut o = String::from("block\tsequence\tstart\tend\th2_sequence\th2_start\th2_end\tstrand\tchain\tcallable\tsnps\tinsertions\tdeletions\tcomplex");
+        let reads = self.summary.reads.is_some();
+        o += if reads { ReadTally::HEADER } else { "" };
+        o.push('\n');
         let name = |f: &Indexed, i: usize| String::from_utf8_lossy(&f.fai.entries[i].name).into_owned();
         for b in &self.blocks {
             let n = &b.n;
             o += &format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}\n",
                 b.id,
                 name(hap1, b.target.seq),
                 b.target.start,
@@ -506,7 +646,8 @@ impl Comparison {
                 n.snps,
                 n.insertions,
                 n.deletions,
-                n.complex
+                n.complex,
+                if reads { n.reads.cells() } else { String::new() }
             );
         }
         o

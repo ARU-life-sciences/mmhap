@@ -26,6 +26,7 @@ mm-io = { version = "0.2.1", features = ["bgzf"] }
 mmat = { version = "0.4.0", default-features = false }
 # blocks are called on all threads
 rayon = "1.10"
+mmkt = { version = "0.6.0", default-features = false }
 # VCF writing and normalisation; a path until 0.1.0 is on crates.io
 mmvt = { path = "../mmvt", default-features = false }
 

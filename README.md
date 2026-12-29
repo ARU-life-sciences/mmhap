@@ -58,7 +58,7 @@ let hap1 = mmft::Indexed::require("hap1.fa.gz")?;
 let hap2 = mmft::Indexed::require("hap2.fa.gz")?;
 let alns = read_paf("aln.paf".as_ref(), &hap1, &hap2, 8)?;
 let out = Outputs { vcf: "birch.vcf.gz".as_ref(), provenance: None };
-let c = compare(alns, &hap1, &hap2, &Options::default(), &out)?;
+let c = compare(alns, &hap1, &hap2, None, &Options::default(), &out)?;
 println!("{} SNPs in {} bases", c.summary.n.snps, c.summary.n.callable);
 ```
 

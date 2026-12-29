@@ -8,6 +8,7 @@
 //! - [`compare`]: the allelic blocks of a PAF, their differences as a
 //!   normalised VCF, and counts per window and genome-wide.
 //! - [`call`]: the differences along one alignment.
+//! - [`support`]: whether the reads hold both alleles.
 //! - [`paftools`]: `paftools.js call`, on a PAF with `cs:Z:` tags.
 //!
 //! ```no_run
@@ -17,7 +18,7 @@
 //! let hap2 = mmft::Indexed::require("hap2.fa.gz")?;
 //! let alns = read_paf("aln.paf".as_ref(), &hap1, &hap2, 8)?;
 //! let out = Outputs { vcf: "birch.vcf.gz".as_ref(), provenance: None };
-//! let c = compare(alns, &hap1, &hap2, &Options::default(), &out)?;
+//! let c = compare(alns, &hap1, &hap2, None, &Options::default(), &out)?;
 //! println!("{} SNPs in {} bases", c.summary.n.snps, c.summary.n.callable);
 //! # Ok::<(), anyhow::Error>(())
 //! ```
@@ -26,3 +27,4 @@ pub mod call;
 pub mod compare;
 pub mod paf;
 pub mod paftools;
+pub mod support;

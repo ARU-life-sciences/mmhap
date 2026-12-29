@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use mmhap::{compare, paftools};
+use mmhap::{compare, paftools, support};
 use mmio::log::{fmt, step, warn};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -45,6 +45,10 @@ PREFIX.windows.tsv, PREFIX.blocks.tsv and PREFIX.summary.tsv. Rates are per call
 of haplotype 1 aligned with one of haplotype 2, both A, C, G or T. Tables count from 0, ends
 excluded; the VCF from 1. Index the VCF with `tabix -p vcf`.
 
+--reads TABLE looks up a k-mer of each allele in the reads' k-mer table. KC1 and KC2 are the counts.
+FILTER is PASS where each allele is there once, unseen where one is not in the reads, multi where
+one is there more than once (on both haplotypes, or a repeat) and nokmer where no k-mer tells.
+
 --paftools gives what paftools.js call (minimap2 2.28) gives, on stdout or in -o FILE, with its
 errors put right: QSTRAND, coverage where alignments partly overlap a deletion, and indels at the
 ends of a sequence.";
@@ -61,6 +65,9 @@ struct CallArgs {
     /// `-` for stdin
     #[arg(long, value_name = "PAF")]
     paf: PathBuf,
+    /// K-mer table of the reads (FastK or mmkt, .ktab): checks that both alleles are in them
+    #[arg(long, value_name = "KTAB", conflicts_with = "paftools")]
+    reads: Option<PathBuf>,
     /// Prefix of the output files; with --paftools, the output file [default there: stdout]
     #[arg(short = 'o', long, value_name = "PREFIX", required_unless_present = "paftools")]
     output: Option<PathBuf>,
@@ -162,7 +169,8 @@ fn call(a: &CallArgs, threads: usize, prov: &mmio::Provenance) -> Result<()> {
     step!("read {} alignments", fmt::count(alns.len() as u64));
     let opts = compare::Options { window: a.window, sample: a.sample.clone(), threads, ..Default::default() };
     let out = compare::Outputs { vcf, provenance: prov.wanted(Some(vcf)).then(|| prov.vcf_line()) };
-    let c = compare::compare(alns, &hap1, &hap2, &opts, &out)?;
+    let reads = a.reads.as_deref().map(support::Reads::open).transpose()?;
+    let c = compare::compare(alns, &hap1, &hap2, reads.as_ref(), &opts, &out)?;
     let head = |p: &Path| if prov.wanted(Some(p)) { prov.table_line() } else { String::new() };
     for (p, table) in
         [(windows, c.windows_table(&hap1, a.window)), (blocks, c.blocks_table(&hap1, &hap2)), (summary, c.summary.table())]
@@ -190,6 +198,14 @@ fn call(a: &CallArgs, threads: usize, prov: &mmio::Provenance) -> Result<()> {
         fmt::count(n.deletions),
         fmt::count(n.complex)
     );
+    if let Some((k, d)) = s.reads {
+        let pc = |a: u64| 100.0 * of(a, n.snps);
+        let [yes, unseen, multi, unknown] = n.reads.snps;
+        step!(
+            "reads: {k}-mers, one copy {:.1} deep; SNPs: {:.1}% confirmed, {:.1}% with an allele unseen, {:.1}% over one copy, {:.1}% not known",
+            d.one, pc(yes), pc(unseen), pc(multi), pc(unknown)
+        );
+    }
     if s.ambiguous > 0 {
         warn!("{} indels left out: they hold ambiguous bases other than N", fmt::count(s.ambiguous));
     }
@@ -207,7 +223,9 @@ fn main() {
     let cli = Cli::parse();
     let Cmd::Call(a) = &cli.cmd;
     let threads = a.threads.filter(|&n| n > 0).unwrap_or_else(mmio::default_threads);
-    let inputs: Vec<PathBuf> = [Some(&a.paf), a.hap1.as_ref(), a.hap2.as_ref(), a.reference.as_ref()].into_iter().flatten().cloned().collect();
+    // a table may be named without its extension
+    let ktab = a.reads.as_ref().map(|p| if p.extension().is_some_and(|x| x == "ktab") { p.clone() } else { PathBuf::from(format!("{}.ktab", p.display())) });
+    let inputs: Vec<PathBuf> = [Some(&a.paf), a.hap1.as_ref(), a.hap2.as_ref(), a.reference.as_ref(), ktab.as_ref()].into_iter().flatten().cloned().collect();
     let outputs = a.outputs();
     if let Err(e) = check_outputs(&inputs, outputs.iter().map(|p| p.as_path()).chain(cli.log.file())) {
         eprintln!("mmhap: error: {e}");

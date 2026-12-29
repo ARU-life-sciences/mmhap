@@ -31,7 +31,7 @@ fn run(d: &Path, threads: usize) -> anyhow::Result<(Comparison, String)> {
     let (hap1, hap2) = (index(d.join("hap1.fa")), index(d.join("hap2.fa")));
     let alns = read_paf(&d.join("aln.paf"), &hap1, &hap2, 1)?;
     let vcf = d.join("out.vcf");
-    let c = compare(alns, &hap1, &hap2, &Options { threads, ..Default::default() }, &Outputs { vcf: &vcf, provenance: None })?;
+    let c = compare(alns, &hap1, &hap2, None, &Options { threads, ..Default::default() }, &Outputs { vcf: &vcf, provenance: None })?;
     Ok((c, std::fs::read_to_string(vcf)?))
 }
 
@@ -145,7 +145,7 @@ fn an_indel_beside_a_snp() {
         o.net.min_len = 1;
         let vcf = d.join("out.vcf");
         let alns = read_paf(&d.join("aln.paf"), &hap1, &hap2, 1).unwrap();
-        compare(alns, &hap1, &hap2, &o, &Outputs { vcf: &vcf, provenance: None }).unwrap();
+        compare(alns, &hap1, &hap2, None, &o, &Outputs { vcf: &vcf, provenance: None }).unwrap();
         let v = std::fs::read_to_string(vcf).unwrap();
         let v: Vec<&str> = v.lines().filter(|l| !l.starts_with('#')).collect();
         let (p1, p2) = if strand == '+' { (9, 9) } else { (15, 13) };
@@ -166,7 +166,7 @@ fn an_indel_stays_in_its_block() {
     let mut o = Options::default();
     (o.net.min_score, o.net.min_len) = (-100, 1);
     let vcf = d.join("out.vcf");
-    let c = compare(read_paf(&d.join("aln.paf"), &hap1, &hap2, 1).unwrap(), &hap1, &hap2, &o, &Outputs { vcf: &vcf, provenance: None }).unwrap();
+    let c = compare(read_paf(&d.join("aln.paf"), &hap1, &hap2, 1).unwrap(), &hap1, &hap2, None, &o, &Outputs { vcf: &vcf, provenance: None }).unwrap();
     assert_eq!((c.summary.blocks, c.summary.at_edge), (2, 1));
     assert_eq!(calls(&std::fs::read_to_string(vcf).unwrap()), [("a".into(), 11, "ACA".into(), "A".into())]);
 }
