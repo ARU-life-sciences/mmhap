@@ -52,6 +52,7 @@ fn run(d: &Path, p: &Pair, genome: &HashMap<Kmer, u16>) -> (Comparison, String) 
 }
 
 /// A VCF line's place, FILTER and counts.
+#[allow(clippy::type_complexity)]
 fn line(l: &str) -> ((String, usize), bool, String, [Option<u16>; 2], (String, usize)) {
     let f: Vec<&str> = l.split('\t').collect();
     let info: HashMap<&str, &str> = f[7].split(';').map(|x| x.split_once('=').unwrap()).collect();
@@ -130,4 +131,33 @@ fn assembly_errors_are_unseen() {
         }
     }
     assert!(found == wrong.len() && found > 20, "{found} of {}", wrong.len());
+}
+
+/// Errors in the assembly do not break up an identical tract, if the reads
+/// say they are errors.
+#[test]
+fn errors_do_not_end_a_tract() {
+    let mut p = simulate(5);
+    let genome = copies(&p);
+    // chr1:60,000-110,000 is the same in both; an error every 2 kb
+    let s = &mut p.hap1[0].1;
+    for at in (62_000..108_000).step_by(2000) {
+        s[at] = if s[at].eq_ignore_ascii_case(&b'A') { b'C' } else { b'A' };
+    }
+    let d = dir("tract");
+    let open = |f: &str| mmft::Indexed::open_or_build(d.join(f), 1).unwrap().unwrap();
+    // (mmat aligns them again, as the simulated alignment has no such SNPs)
+    std::fs::write(d.join("hap1.fa"), common::fasta(&p.hap1)).unwrap();
+    std::fs::write(d.join("hap2.fa"), common::fasta(&p.hap2)).unwrap();
+    KmerList::from_kmers(K, genome.iter().map(|(&x, &n)| (x, n * DEPTH))).unwrap().write_table(d.join("reads"), &TableOptions::default()).unwrap();
+    let (hap1, hap2, reads) = (open("hap1.fa"), open("hap2.fa"), Reads::open(&d.join("reads")).unwrap());
+    let mut o = Options { threads: 2, ..Default::default() };
+    (o.tracts.min_len, o.tracts.per_difference) = (20_000, 5_000);
+    let tract = |reads: Option<&Reads>| {
+        let alns = mmhap::align::align((&d.join("hap1.fa"), &hap1), (&d.join("hap2.fa"), &hap2), 2).unwrap();
+        let vcf = d.join("out.vcf");
+        let c = compare(alns, &hap1, &hap2, reads, &o, Outputs { vcf: &vcf, provenance: None, insertions: None }).unwrap();
+        c.tracts.iter().filter(|t| t.seq == 0 && t.start <= 60_000 && t.end >= 110_000).count()
+    };
+    assert_eq!((tract(Some(&reads)), tract(None)), (1, 0));
 }

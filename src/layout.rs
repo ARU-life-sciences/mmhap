@@ -121,6 +121,113 @@ pub struct End {
 pub const MIN_INVERSION: u64 = 1000;
 pub const MIN_MOVED: u64 = 20_000;
 
+/// Blocks of an inversion are at most this far apart, or as far as they have
+/// bases aligned.
+const MAX_APART: i64 = 10_000;
+
+/// Where a block lies on both haplotypes of a pair, whose strand is forward.
+#[derive(Clone, Copy, Debug)]
+struct Lie {
+    start: i64,
+    end: i64,
+    h2: (i64, i64),
+}
+
+/// The heaviest set of `items`, (key, weight), whose keys go up.
+fn heaviest(items: &[(i64, i64)]) -> Vec<usize> {
+    let mut keys: Vec<i64> = items.iter().map(|x| x.0).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    // a Fenwick tree of the best (weight, item) over the keys up to each
+    let mut tree: Vec<(i64, usize)> = vec![(0, usize::MAX); keys.len() + 1];
+    let mut before = vec![usize::MAX; items.len()];
+    let mut best = (0, usize::MAX);
+    for (i, &(key, weight)) in items.iter().enumerate() {
+        let rank = keys.partition_point(|&k| k < key);
+        let (mut at, mut from) = (rank, (0, usize::MAX));
+        while at > 0 {
+            if tree[at].0 > from.0 {
+                from = tree[at];
+            }
+            at &= at - 1;
+        }
+        before[i] = from.1;
+        let here = (from.0 + weight, i);
+        if here.0 > best.0 {
+            best = here;
+        }
+        at = rank + 1;
+        while at < tree.len() {
+            if here.0 > tree[at].0 {
+                tree[at] = here;
+            }
+            at += at & at.wrapping_neg();
+        }
+    }
+    let mut out = Vec::new();
+    let mut i = best.1;
+    while i != usize::MAX {
+        out.push(i);
+        i = before[i];
+    }
+    out.reverse();
+    out
+}
+
+/// The inversions of a pair: `ahead` are its blocks on the pair's strand,
+/// `turned` the others, both in order along haplotype 1. The heaviest
+/// collinear set of `ahead` is the backbone. Turned blocks that go backwards
+/// together, near each other, may be an inversion. It is one if it lies in
+/// the same place of the backbone on both haplotypes, or if the blocks of the
+/// backbone that say otherwise have fewer bases than it has: then they are
+/// the stray ones. An inversion at the end of a sequence has one flank.
+fn inversions(ahead: &[Lie], turned: &[Lie]) -> Vec<(i64, i64, (i64, i64))> {
+    let weigh = |x: &Lie| x.end - x.start;
+    // the backbone, with the inversions taken so far, and their aligned bases
+    let mut line: Vec<(Lie, i64)> = heaviest(&ahead.iter().map(|x| (x.h2.0, weigh(x))).collect::<Vec<_>>()).into_iter().map(|i| (ahead[i], weigh(&ahead[i]))).collect();
+    if line.is_empty() {
+        return Vec::new();
+    }
+    let mut found: Vec<(Lie, i64)> = Vec::new();
+    let mut left = turned.to_vec();
+    while !left.is_empty() {
+        let chain: Vec<Lie> = heaviest(&left.iter().map(|x| (-x.h2.0, weigh(x))).collect::<Vec<_>>()).into_iter().map(|i| left[i]).collect();
+        // the stretch of it that holds together, from its longest block
+        let long = (0..chain.len()).max_by_key(|&i| weigh(&chain[i])).unwrap_or(0);
+        let (mut a, mut b, mut bases) = (long, long, weigh(&chain[long]));
+        let near = |x: &Lie, y: &Lie, bases: i64| (y.start - x.end).max(x.h2.0 - y.h2.1) <= bases.max(MAX_APART);
+        loop {
+            if a > 0 && near(&chain[a - 1], &chain[a], bases) {
+                a -= 1;
+                bases += weigh(&chain[a]);
+            } else if b + 1 < chain.len() && near(&chain[b], &chain[b + 1], bases) {
+                b += 1;
+                bases += weigh(&chain[b]);
+            } else {
+                break;
+            }
+        }
+        let whole = Lie { start: chain[a].start, end: chain[b].end, h2: (chain[b].h2.0, chain[a].h2.1) };
+        found.push((whole, bases));
+        left.retain(|x| (x.end <= whole.start || x.start >= whole.end) && (x.h2.1 <= whole.h2.0 || x.h2.0 >= whole.h2.1));
+    }
+    found.sort_by_key(|x| std::cmp::Reverse(x.1));
+    let mut out = Vec::new();
+    for (x, bases) in found {
+        let agrees = |y: &Lie| (y.end <= x.start && y.h2.1 <= x.h2.0) || (y.start >= x.end && y.h2.0 >= x.h2.1);
+        let against: i64 = line.iter().filter(|y| !agrees(&y.0)).map(|y| y.1).sum();
+        if against < bases {
+            line.retain(|y| agrees(&y.0));
+            line.push((x, bases));
+            out.push((x.start, x.end, x.h2));
+        }
+    }
+    // one that a larger one put aside is gone from the backbone
+    out.retain(|x| line.iter().any(|y| (y.0.start, y.0.end, y.0.h2) == *x));
+    out.sort_unstable();
+    out
+}
+
 /// Inversions within pairs of sequences, and joins of two sequences of
 /// haplotype 1 that both have a partner. `blocks` are in order along
 /// haplotype 1.
@@ -130,18 +237,18 @@ pub fn events(blocks: &[Block], pairs: &Pairs) -> Vec<Event> {
         let a = on[0].target.seq;
         let Some(b) = pairs.of1(a) else { continue };
         let main = pairs.shared[&(a, b)].reverse();
-        let on: Vec<&Block> = on.iter().filter(|x| x.query.seq == b && x.target.len() >= MIN_INVERSION).collect();
-        let runs: Vec<&[&Block]> = on.chunk_by(|x, y| x.reverse == y.reverse).collect();
-        for w in runs.windows(3) {
-            let (before, run, after) = (w[0][w[0].len() - 1], w[1], w[2][0]);
-            if run[0].reverse == main {
-                continue;
-            }
-            let (s, e) = (run.iter().map(|x| x.query.start).min().unwrap_or(0), run.iter().map(|x| x.query.end).max().unwrap_or(0));
-            let (lo, hi) = if main { (after, before) } else { (before, after) };
-            if lo.query.end <= s && e <= hi.query.start {
-                out.push(Event::Inversion { seq: a, start: run[0].target.start, end: run[run.len() - 1].target.end, h2: (b, s, e) });
-            }
+        // both haplotypes read so that the pair's strand is forward
+        let lie = |x: &Block| Lie {
+            start: x.target.start as i64,
+            end: x.target.end as i64,
+            h2: if main { (-(x.query.end as i64), -(x.query.start as i64)) } else { (x.query.start as i64, x.query.end as i64) },
+        };
+        let on = on.iter().filter(|x| x.query.seq == b && x.target.len() >= MIN_INVERSION);
+        let (turned, ahead): (Vec<&Block>, Vec<&Block>) = on.partition(|x| x.reverse != main);
+        let (turned, ahead): (Vec<Lie>, Vec<Lie>) = (turned.into_iter().map(lie).collect(), ahead.into_iter().map(lie).collect());
+        for (start, end, h2) in inversions(&ahead, &turned) {
+            let h2 = if main { (-h2.1, -h2.0) } else { h2 };
+            out.push(Event::Inversion { seq: a, start: start as u64, end: end as u64, h2: (b, h2.0 as u64, h2.1 as u64) });
         }
     }
     // along haplotype 2: runs on one sequence of haplotype 1, short ones left out
@@ -302,13 +409,60 @@ mod tests {
         let k = 1000;
         let b = [block((0, 0, 50 * k), (0, 0, 50 * k), false), block((0, 50 * k, 60 * k), (0, 50 * k, 60 * k), true), block((0, 60 * k, 90 * k), (0, 60 * k, 90 * k), false)];
         let inv = Event::Inversion { seq: 0, start: 50 * k, end: 60 * k, h2: (0, 50 * k, 60 * k) };
-        assert_eq!(found(&b), [inv.clone()]);
+        assert_eq!(found(&b), std::slice::from_ref(&inv));
         // haplotype 2 the other way round
         let turned: Vec<Block> = b.iter().map(|b| block((0, b.target.start, b.target.end), (0, 90 * k - b.query.end, 90 * k - b.query.start), !b.reverse)).collect();
         assert_eq!(found(&turned), [Event::Inversion { seq: 0, start: 50 * k, end: 60 * k, h2: (0, 30 * k, 40 * k) }]);
         // turned round and moved is not an inversion in place
         let moved = [b[0].clone(), block((0, 50 * k, 60 * k), (0, 95 * k, 105 * k), true), b[2].clone()];
         assert_eq!(found(&moved), []);
+    }
+
+    #[test]
+    fn stray_blocks_and_chromosome_ends_hide_no_inversion() {
+        let k = 1000;
+        let inv = |s, e| Event::Inversion { seq: 0, start: s * k, end: e * k, h2: (0, s * k, e * k) };
+        let at = |t: (u64, u64), q: (u64, u64), r| block((0, t.0 * k, t.1 * k), (0, q.0 * k, q.1 * k), r);
+        // in three blocks, with a stray one between it and its flank, and another of its own strand elsewhere
+        let b = [
+            at((0, 100), (0, 100), false),
+            at((100, 130), (170, 200), true),
+            at((131, 160), (140, 168), true),
+            at((162, 200), (100, 138), true),
+            at((201, 203), (138, 140), false),
+            at((204, 206), (700, 702), true),
+            at((210, 500), (210, 500), false),
+        ];
+        assert_eq!(found(&b), [inv(100, 200)]);
+        // at either end there is one flank
+        assert_eq!(found(&[at((0, 40), (0, 40), true), at((40, 300), (40, 300), false), at((300, 330), (300, 330), true)]), [inv(0, 40), inv(300, 330)]);
+        // two beside each other; two short blocks far apart are not one long inversion (they cross, so one at most is in place)
+        assert_eq!(found(&[at((0, 100), (0, 100), false), at((100, 120), (100, 120), true), at((120, 150), (120, 150), true), at((150, 300), (150, 300), false)]), [inv(100, 120), inv(120, 150)]);
+        let far = found(&[at((0, 500), (0, 500), false), at((510, 512), (788, 790), true), at((788, 790), (510, 512), true), at((800, 1500), (800, 1500), false)]);
+        assert_eq!(far, [Event::Inversion { seq: 0, start: 788 * k, end: 790 * k, h2: (0, 510 * k, 512 * k) }]);
+    }
+
+    #[test]
+    fn the_heaviest_rising_set_is_found() {
+        assert_eq!(heaviest(&[]), [0usize; 0]);
+        assert_eq!(heaviest(&[(5, 1), (1, 3), (2, 3), (9, 1), (3, 10), (3, 11), (4, 1)]), [1, 2, 5, 6]);
+        // against every subset, on small random sets
+        let mut x = 7u64;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n) as i64
+        };
+        for _ in 0..300 {
+            let v: Vec<(i64, i64)> = (0..9).map(|_| (next(12), 1 + next(20))).collect();
+            let rises = |s: &[usize]| s.windows(2).all(|w| w[0] < w[1] && v[w[0]].0 < v[w[1]].0);
+            let sum = |s: &[usize]| s.iter().map(|&i| v[i].1).sum::<i64>();
+            let most = (0..1u32 << 9).map(|m| (0..9).filter(|i| m >> i & 1 == 1).collect::<Vec<_>>()).filter(|s| rises(s)).map(|s| sum(&s)).max();
+            let got = heaviest(&v);
+            assert!(rises(&got));
+            assert_eq!(Some(sum(&got)), most);
+        }
     }
 
     #[test]

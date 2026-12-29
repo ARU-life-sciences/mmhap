@@ -55,3 +55,23 @@ the VCF. 2026-12-28, birch: 0 of 27,079 blocks wrong from `asm5.paf` (3,136,234 
 mmhap call --paf aln.paf hap1.fa.gz hap2.fa.gz -o out
 python3 dev/roundtrip.py out hap1.fa.gz hap2.fa.gz
 ```
+
+2026-12-29, birch, aligned by mmhap itself with the reads: 0 of 5,820 blocks wrong (5,805,796 records);
+93 s and 9.4 GB on 6 threads. From `asm5.paf`: 0 of 5,021 (3,900,344 records), 27 s and 0.3 GB on 3.
+
+# Reads (`--reads`) on birch
+
+One copy is 24.5 deep; GenomeScope says 25.06. In blocks 2-5% diverged, mmat's SNPs are confirmed as
+often as minimap2's (72% and 71%), over 48.8 Mb instead of 21.8 Mb. Confirmed SNPs per kb of
+single-copy sequence: 14.05 with mmat, 9.49 with minimap2 asm5; GenomeScope's heterozygosity is 1.47-1.49%.
+
+# dev/invcheck.py: inversions against SyRI
+
+SyRI 1.7.1 on the 14 chromosome pairs (minimap2 `-cx asm10 --eqx`), inversions of 1 kb and more, the
+same if they overlap by half of the longer. 2026-12-29: mmhap 81, SyRI 38, 24 of them the same. Most
+of mmhap's others are where minimap2 asm5 has no alignment, so they are unconfirmed. SyRI's others are mainly
+where mmhap aligned the sequence forward or with another chromosome, or span mostly unaligned sequence.
+
+# dev/species: every species
+
+`list.py`, `run.sh` (an element of an LSF array), `row.py` and `table.py`; each says what it does.

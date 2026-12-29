@@ -390,7 +390,10 @@ fn call_block(
         let w = &mut windows[win(e.t.min(t.len() - 1))];
         let long = e.tl.abs_diff(e.ql) >= LONG;
         let kind = e.kind(&t, &q);
-        if !matches!(kind, Kind::Unknown) && (long || matches!(kind, Kind::Snp | Kind::Complex)) {
+        // with reads, only what they confirm ends an identical tract: assembly errors
+        // and differences between copies of a repeat do not
+        let real = verdict(n).is_none_or(|v| v == Verdict::Confirmed as usize);
+        if real && !matches!(kind, Kind::Unknown) && (long || matches!(kind, Kind::Snp | Kind::Complex)) {
             marks.push(Mark { at: t0 + e.t as u64, len: e.tl as u64, cost: 0 });
         }
         if long && writable(e, &t, &q) {
@@ -773,7 +776,7 @@ fn event_records(events: &[Event], hap1: &Indexed, hap2: &Indexed, ids: &[u32], 
     for e in events {
         match e {
             Event::Inversion { seq, start, end, h2 } => {
-                // POS is the base before (an inversion has a block before it)
+                // POS is the base before, or the first base if there is none
                 let pos = start.saturating_sub(1);
                 let mut r = Record::new();
                 r.set_pos(ids[*seq], pos + 1);

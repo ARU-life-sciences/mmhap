@@ -1,9 +1,9 @@
 # mmhap
 
 mmhap is a command-line tool and Rust library that compares the two haplotypes of a diploid
-assembly. It reads both haplotypes (FASTA) and an alignment between them (PAF), and writes their
-SNPs and indels as VCF, with heterozygosity per window and for the genome. It can also call as
-minimap2's `paftools.js call` does, with that script's errors put right.
+assembly. It aligns them (FASTA in), or reads your alignment (PAF), and writes their SNPs, indels and
+structural variants as VCF, with tables of heterozygosity, long insertions and identical tracts. It
+checks alleles against the reads' k-mers, and can call as minimap2's `paftools.js call` does.
 
 ## Install
 
@@ -19,35 +19,41 @@ cargo install --path mmhap
 ## Usage
 
 ```sh
-minimap2 -cx asm5 --cs hap1.fa.gz hap2.fa.gz > aln.paf    # align haplotype 2 with haplotype 1
-mmhap call --paf aln.paf hap1.fa.gz hap2.fa.gz -o birch   # birch.vcf.gz and three tables
-tabix -p vcf birch.vcf.gz                                 # index the VCF
+mmhap call hap1.fa.gz hap2.fa.gz -o birch                       # align, and call the differences
+mmhap call --reads reads.ktab hap1.fa.gz hap2.fa.gz -o birch    # and check them against the reads
+tabix -p vcf birch.vcf.gz                                       # index the VCF
 
-mmat align -F pafx hap2.fa.gz hap1.fa.gz > aln.paf        # or align with mmat (or FastGA)
+minimap2 -cx asm5 --cs hap1.fa.gz hap2.fa.gz > aln.paf          # or bring your own alignment
+mmhap call --paf aln.paf hap1.fa.gz hap2.fa.gz -o birch
 
-mmhap call --paftools --paf aln.paf > calls.txt               # as paftools.js call
-mmhap call --paftools --paf aln.paf -f hap1.fa.gz > calls.vcf # as paftools.js call -f
+mmhap call --paftools --paf aln.paf -f hap1.fa.gz > calls.vcf   # as paftools.js call -f
 ```
 
-The FASTAs may be plain or BGZF. The PAF may be plain, gzip, BGZF or zstd, or `-` for stdin. Each
-alignment needs its path: a `cg:Z:` tag with `=` and `X`, or a `cs:Z:` tag.
+The FASTAs may be plain or BGZF. A PAF has haplotype 2 as the query, and each alignment needs its
+path: a `cg:Z:` tag with `=` and `X`, or a `cs:Z:` tag.
 
 | Option | What it is for |
 |---|---|
 | `-o PREFIX` | names of the output files |
+| `--reads TABLE` | k-mer table of the reads, from FastK or [mmkt](https://github.com/ARU-life-sciences/mmkt) (`.ktab`) |
+| `--paf PAF` | an alignment to use; without it, mmhap aligns with [mmat](https://github.com/ARU-life-sciences/mmat) |
 | `-W BP` | window length (default 100,000) |
+| `-t BP` | shortest identical tract (default 1,000,000) |
 | `-s NAME` | sample name in the VCF |
 | `-j N` | threads |
 | `--paftools` | the rules and output of `paftools.js call`, with its options `-l -L -q -g -f -s` |
 
 **Which alignments count.** Two haplotypes' alignments include some between paralogous copies, which
-would give false heterozygous sites. mmhap keeps the one-to-one set that
-[mmat](https://github.com/ARU-life-sciences/mmat)'s `net` picks by chain score, so each base of
-either haplotype is compared at most once.
+would give false heterozygous sites. mmhap keeps the one-to-one set that mmat's `net` picks by chain
+score, so each base of either haplotype is compared at most once. Neighbouring alignments are joined
+over the insertion or deletion between them.
 
 **Indels** are left-aligned, as `bcftools norm` does it, but within the alignment. `bcftools norm`
 can move an indel past a SNP of the same haplotype, and the two records then describe a haplotype
 that is not there. mmhap moves both, so all the records together turn haplotype 1 into haplotype 2.
+
+**Reads.** With `--reads`, mmhap looks up the k-mer across each allele. K-mers that both haplotypes
+share give the depth of two copies. At a true heterozygous site each allele is at the depth of one.
 
 ### Library
 
@@ -56,7 +62,7 @@ use mmhap::compare::{compare, read_paf, Options, Outputs};
 
 let hap1 = mmft::Indexed::require("hap1.fa.gz")?;
 let hap2 = mmft::Indexed::require("hap2.fa.gz")?;
-let alns = read_paf("aln.paf".as_ref(), &hap1, &hap2, 8)?;
+let alns = read_paf("aln.paf".as_ref(), &hap1, &hap2, 8)?; // or mmhap::align::align
 let out = Outputs { vcf: "birch.vcf.gz".as_ref(), provenance: None, insertions: None };
 let c = compare(alns, &hap1, &hap2, None, &Options::default(), out)?;
 println!("{} SNPs in {} bases", c.summary.n.snps, c.summary.n.callable);
@@ -64,29 +70,42 @@ println!("{} SNPs in {} bases", c.summary.n.snps, c.summary.n.callable);
 
 ## Output
 
-`PREFIX.vcf.gz` is on haplotype 1's coordinates, with genotype `0|1`. Indels of any length have their
-sequence in REF and ALT.
+`PREFIX.vcf.gz` is on haplotype 1's coordinates, with genotype `0|1`. Insertions and deletions of any
+length have their sequence in REF and ALT, and `SVTYPE` and `SVLEN` from 50 bases. Inversions are
+`<INV>`. Breakends (`BND`) are places where haplotype 2 joins two chromosomes of haplotype 1.
 
 | INFO | Meaning |
 |---|---|
-| `H2NAME` | haplotype 2 sequence |
-| `H2POS` | where the stretch aligned with ALT starts on it (from 1, forward strand) |
-| `H2STRAND` | the strand of haplotype 2 that ALT is on |
+| `H2NAME`, `H2POS`, `H2STRAND` | haplotype 2's sequence, position (from 1, forward strand) and strand for ALT |
 | `BLOCK` | the alignment block, a line of `PREFIX.blocks.tsv` |
+| `KC1`, `KC2` | with `--reads`: times the reads hold haplotype 1's and 2's allele |
+
+| FILTER, with `--reads` | Meaning |
+|---|---|
+| `PASS` | the reads hold each allele at the depth of one copy |
+| `unseen` | an allele is not in the reads: likely an assembly error |
+| `multi` | an allele is there more than once: a repeat, or on both haplotypes |
+| `nokmer` | no k-mer tells the alleles apart |
 
 The tables count from 0, ends excluded, and start with a `#mm` line that records the command and its
 inputs.
 
 | File | Contents |
 |---|---|
-| `PREFIX.windows.tsv` | `sequence start end callable snps insertions deletions complex snps_per_kb` |
+| `PREFIX.summary.tsv` | `measure value`: callable bases, SNP rate, ts/tv, SNP classes, CpG transitions, variants by size, tracts |
+| `PREFIX.windows.tsv` | callable bases and differences in each window |
 | `PREFIX.blocks.tsv` | each block: its place on both haplotypes, strand, chain rank and the same counts |
-| `PREFIX.summary.tsv` | `measure value`: callable bases, SNP rate, ts/tv, the six SNP classes, transitions at CpG, indels by size |
+| `PREFIX.pairs.tsv` | the sequences that pair up, with aligned fractions, and those without a partner |
+| `PREFIX.tracts.bed` | stretches where the haplotypes are the same, but for one SNP or long indel in 50 kb |
+| `PREFIX.insertions.tsv.gz` | insertions and deletions from 50 bases: both places, target-site duplication, flank identity, sequence |
 
 - **Callable** bases are haplotype 1's bases aligned with one of haplotype 2, both A, C, G or T. Rates
   are per callable base. Sequence without an alignment is never counted as identical.
+- **Tracts:** with `--reads`, only differences the reads confirm count against a tract.
 - **Complex** is a stretch replaced by another, at least one of them 2 bases or longer.
 - **SNP classes** (`C>T`) go from haplotype 1 to haplotype 2. Neither is the ancestor.
+- **`snps_per_kb_single_copy`** counts only confirmed SNPs, over the callable sequence that the shared
+  k-mers show to be there once in each haplotype.
 
 With `--paftools`, the text or VCF goes to stdout (or `-o FILE`) and the counts to stderr.
 
