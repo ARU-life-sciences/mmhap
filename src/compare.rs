@@ -622,7 +622,7 @@ pub fn compare(alns: Vec<Alignment>, hap1: &Indexed, hap2: &Indexed, reads: Opti
     let events = layout::events(&laid, &pairs);
     drop(laid);
 
-    let support = reads.map(|r| look_up(&kept, hap1, hap2, r, opts.threads, &pool)).transpose()?;
+    let support = reads.map(|r| look_up(&kept, hap1, hap2, r, &pool)).transpose()?;
     sum.reads = support.as_ref().zip(reads).map(|((_, d), r)| (r.k(), *d));
 
     let mut h = Header::new();
@@ -841,8 +841,8 @@ fn event_records(events: &[Event], hap1: &Indexed, hap2: &Indexed, ids: &[u32], 
 }
 
 /// The counts in the reads for every block, and the reads' depth.
-fn look_up(kept: &[Allelic], hap1: &Indexed, hap2: &Indexed, reads: &Reads, threads: usize, pool: &rayon::ThreadPool) -> Result<(Vec<support::Block>, Depth)> {
-    let mut l = reads.lookup(threads);
+fn look_up(kept: &[Allelic], hap1: &Indexed, hap2: &Indexed, reads: &Reads, pool: &rayon::ThreadPool) -> Result<(Vec<support::Block>, Depth)> {
+    let mut l = reads.lookup(pool);
     for part in batches(kept, 256 << 20) {
         let found: Vec<support::Kmers> = pool.install(|| {
             part.par_iter()

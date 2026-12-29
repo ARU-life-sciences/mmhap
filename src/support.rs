@@ -14,8 +14,6 @@
 
 use crate::call::{Edit, is_acgt};
 use anyhow::{Context, Result, bail};
-use mmkt::list::KmerList;
-use mmkt::matrix::{KmerSet, MatrixOptions, count_matrix_each};
 use mmkt::{Kmer, Table};
 use std::path::Path;
 
@@ -167,9 +165,10 @@ fn allele_kmers(k: usize, (s, at, len): (&[u8], usize, usize), (o, oat, olen): (
 /// Collects the k-mers of blocks and looks them up, some blocks at a time.
 pub struct Lookup<'a> {
     reads: &'a Reads,
-    threads: usize,
-    /// a k-mer, and the allele or shared k-mer it is for
-    queries: Vec<(u128, u32)>,
+    pool: &'a rayon::ThreadPool,
+    kmers: Vec<Kmer>,
+    /// for each k-mer, the allele or shared k-mer it is for
+    places: Vec<u32>,
     blocks: Vec<Block>,
     /// from this block on, counts are still to come
     pending: usize,
@@ -192,8 +191,9 @@ impl Reads {
         self.table.k()
     }
 
-    pub fn lookup(&self, threads: usize) -> Lookup<'_> {
-        Lookup { reads: self, threads, queries: vec![], blocks: vec![], pending: 0, starts: vec![], next: (0, 0) }
+    /// Counts are looked up on `pool`'s threads.
+    pub fn lookup<'a>(&'a self, pool: &'a rayon::ThreadPool) -> Lookup<'a> {
+        Lookup { reads: self, pool, kmers: vec![], places: vec![], blocks: vec![], pending: 0, starts: vec![], next: (0, 0) }
     }
 }
 
@@ -201,7 +201,7 @@ impl Reads {
 /// [`SHARED`] and the shared k-mer's number.
 #[derive(Default)]
 pub struct Kmers {
-    queries: Vec<(u128, u32)>,
+    queries: Vec<(Kmer, u32)>,
     edits: usize,
     shared: Vec<u32>,
 }
@@ -216,7 +216,7 @@ impl Reads {
             for (h, (s, other)) in [(a, b), (b, a)].into_iter().enumerate() {
                 let mut err = None;
                 allele_kmers(k, s, other, |x| match Kmer::from_bytes(x) {
-                    Ok(x) => o.queries.push((x.canonical().bits(), (2 * i + h) as u32)),
+                    Ok(x) => o.queries.push((x.canonical(), (2 * i + h) as u32)),
                     Err(e) => err = Some(e),
                 });
                 if let Some(e) = err {
@@ -231,7 +231,7 @@ impl Reads {
             while next.next_if(|e| e.t + e.tl < at).is_some() {}
             let x = &t[at..at + k];
             if next.peek().is_none_or(|e| e.t > at + k) && x.iter().all(|&b| is_acgt(b)) {
-                o.queries.push((Kmer::from_bytes(x)?.canonical().bits(), SHARED | o.shared.len() as u32));
+                o.queries.push((Kmer::from_bytes(x)?.canonical(), SHARED | o.shared.len() as u32));
                 o.shared.push(at as u32);
             }
             at += EVERY as usize;
@@ -243,11 +243,12 @@ impl Reads {
 impl Lookup<'_> {
     /// Adds the next block's k-mers.
     pub fn push(&mut self, b: Kmers) -> Result<()> {
-        if self.queries.len() + b.queries.len() > PASS {
+        if self.kmers.len() + b.queries.len() > PASS {
             self.flush()?;
         }
         let (e0, s0) = self.next;
-        self.queries.extend(b.queries.iter().map(|&(x, i)| (x, if i & SHARED != 0 { i + s0 } else { i + 2 * e0 })));
+        self.kmers.extend(b.queries.iter().map(|q| q.0));
+        self.places.extend(b.queries.iter().map(|&(_, i)| if i & SHARED != 0 { i + s0 } else { i + 2 * e0 }));
         self.starts.push(self.next);
         self.next = (e0 + b.edits as u32, s0 + b.shared.len() as u32);
         self.blocks.push(Block { alleles: vec![[None; 2]; b.edits], shared: b.shared.into_iter().map(|at| (at, 0)).collect() });
@@ -258,29 +259,9 @@ impl Lookup<'_> {
     }
 
     fn flush(&mut self) -> Result<()> {
-        use rayon::prelude::*;
-        let k = self.reads.k();
-        let mut q = std::mem::take(&mut self.queries);
-        q.par_sort_unstable();
-        let list = KmerList::from_kmers(k, q.chunk_by(|a, b| a.0 == b.0).map(|c| (Kmer::from_bits(c[0].0, k), 1)))?;
-        let mut found: Vec<(u32, u16)> = Vec::with_capacity(q.len());
-        let (mut i, mut lost) = (0, false);
-        let opts = MatrixOptions { threads: self.threads };
-        count_matrix_each(KmerSet::List(&list), std::slice::from_ref(&self.reads.table), &opts, |x, n| {
-            // the list is in the order of the sorted queries
-            lost |= q.get(i).is_none_or(|a| a.0 != x.bits());
-            while let Some(a) = q.get(i)
-                && a.0 == x.bits()
-            {
-                found.push((a.1, n[0]));
-                i += 1;
-            }
-        })?;
-        if lost || i != q.len() {
-            bail!("k-mers came back from the table out of order (a bug: please report it)");
-        }
-        drop(q);
-        for (at, n) in found {
+        let counts = self.pool.install(|| self.reads.table.lookup(&self.kmers))?;
+        self.kmers.clear();
+        for (at, n) in std::mem::take(&mut self.places).into_iter().zip(counts) {
             let (shared, i) = (at & SHARED != 0, at & !SHARED);
             let key = |s: &(u32, u32)| if shared { s.1 } else { 2 * s.0 };
             let b = self.starts.partition_point(|s| key(s) <= i) - 1;
