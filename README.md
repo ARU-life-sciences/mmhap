@@ -111,16 +111,20 @@ With `--paftools`, the text or VCF goes to stdout (or `-o FILE`) and the counts 
 
 ## Performance
 
-Silver birch (*Betula pendula*) GCA_965285905.1 against GCA_965285875.1, 404 Mb, minimap2 2.28 `asm5`
-alignment. Medians of 3 runs, all in one job on an AMD EPYC 7713.
+Silver birch (*Betula pendula*) GCA_965285905.1 against GCA_965285875.1, 404 Mb, on LSF nodes.
 
 | Task | Threads | mmhap | paftools.js 2.28 |
 |---|---|---|---|
-| `call` | 4 | 4.4 s, 192 MB | |
+| `call --reads`, aligning too | 6 | 93 s, 9.4 GB | |
+| `call --paf`, minimap2 `asm5` | 3 | 27 s, 0.3 GB | |
 | `call --paftools`, VCF | 1 | 2.7 s, 144 MB | 9.8 s, 577 MB |
 
-- **`call`:** the VCF and haplotype 1 give back haplotype 2 in all 27,079 birch blocks (317.8 Mb). On 12
+The first two rows are single runs. The last is the median of 3, both tools in one job.
+
+- **`call`:** the VCF and haplotype 1 give back haplotype 2 in all 5,820 birch blocks (361.1 Mb). On 12
   simulated genomes, all 43,004 planted variants are found and nothing else is.
+- **Inversions:** on birch mmhap has 81, SyRI 1.7.1 has 38 of 1 kb or more, and 24 are the same. Most of
+  mmhap's others are where minimap2 aligned nothing, so SyRI could not confirm them.
 - **`--paftools`:** byte-identical to paftools.js with its errors repaired, on birch and on 14,000
   comparisons of random PAFs. The original paftools.js differs on birch in `QSTRAND` (13,283 of
   734,937 records) and in 14 deletions it should not call.
@@ -129,11 +133,11 @@ The scripts are in [`dev/`](dev/README.md).
 
 ## Limitations
 
-- The aligner decides much of the result. On birch, minimap2 `asm5` gives 8.8 SNPs per kb and mmat
-  14.3. Nearly all the difference is in blocks more than 2% diverged, which mmat aligns more of.
-- It does not run an aligner itself.
-- Inversions and translocations are not called. An inversion shows as a block on the other strand.
-- Long indels have no `SVTYPE`.
+- The aligner decides much of the result. On birch, confirmed SNPs per kb of single-copy sequence are
+  14.1 with mmat and 9.5 with minimap2 `asm5`, which leaves out more of the diverged sequence.
+- Confirmed heterozygosity is of the single-copy part of a genome. Where most of it is repeats, the rate
+  can differ much from GenomeScope's.
+- Breakends join chromosomes only. A segment moved within its chromosome, or duplicated, is not called.
 - Diploid assemblies only.
 - An indel in a repeat at the very start of a block stays in its block, where `bcftools norm` would
   move it on (`indels_held_at_block_start` in the summary).
