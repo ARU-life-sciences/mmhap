@@ -7,11 +7,12 @@ checks alleles against the reads' k-mers, and can call as minimap2's `paftools.j
 
 ## Install
 
-mmhap is not on crates.io. Building needs Rust 1.91 or later, on Linux or macOS:
-
 ```sh
-cargo install --git https://github.com/ARU-life-sciences/mmhap
+cargo install mmhap      # or a binary: https://github.com/ARU-life-sciences/mmhap/releases
 ```
+
+Building needs Rust 1.91 or later, on Linux or macOS. The binaries are for Linux x86_64 and macOS (arm64 and
+x86_64).
 
 ## Usage
 
@@ -65,7 +66,7 @@ let c = compare(alns, &hap1, &hap2, None, &Options::default(), out)?;
 println!("{} SNPs in {} bases", c.summary.n.snps, c.summary.n.callable);
 ```
 
-The crate docs are a guide to the library, with tested examples (`cargo doc --open --no-deps`).
+The API docs are a guide to the library, with tested examples: [docs.rs/mmhap](https://docs.rs/mmhap).
 
 ## Output
 

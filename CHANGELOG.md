@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 (Hesperomannia)
+
+First release.
 
 - The library is documented throughout: a guide with tested examples, and every public item.
 - `mmhap call` indexes its VCF: `PREFIX.vcf.gz.tbi`, as `tabix -p vcf` writes, or `.csi` where a sequence of
