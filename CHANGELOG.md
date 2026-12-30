@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The library is documented throughout: a guide with tested examples, and every public item.
 - `mmhap call` indexes its VCF: `PREFIX.vcf.gz.tbi`, as `tabix -p vcf` writes, or `.csi` where a sequence of
   haplotype 1 is longer than 512 Mb (`compare::index_vcf` in the library).
 - `mmhap call hap1 hap2`: aligns the haplotypes itself, with mmat; `--paf` is optional.

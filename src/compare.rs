@@ -21,16 +21,21 @@ use std::io::Write;
 use std::ops::AddAssign;
 use std::path::{Path, PathBuf};
 
+/// Settings of [`compare`]. The defaults are the command's, but for
+/// `threads`, which is 1.
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// how the allelic alignments are picked
     pub net: NetOptions,
     /// joining neighbouring blocks over an insertion or deletion; `None` not to
     pub join: Option<bridge::Options>,
+    /// which stretches are identical tracts
     pub tracts: TractOptions,
-    /// window length
+    /// window length, at least 1
     pub window: u64,
     /// the sample's name in the VCF
     pub sample: String,
+    /// threads; the results do not depend on them
     pub threads: usize,
 }
 
@@ -41,6 +46,13 @@ impl Default for Options {
 }
 
 /// The alignments of a PAF, their sequences numbered as in the FASTA indexes.
+/// Haplotype 2 is the query, and each alignment needs its path: a `cg:Z:` tag
+/// with `=` and `X`, or `cs:Z:`.
+///
+/// # Errors
+///
+/// If the PAF cannot be read, has no alignments, has one without a path, or
+/// names a sequence that its haplotype does not have at that length.
 pub fn read_paf(paf: &Path, hap1: &Indexed, hap2: &Indexed, threads: usize) -> Result<Vec<Alignment>> {
     let mut alns = Vec::new();
     crate::paf::read(paf, threads, |r, _| {
@@ -74,11 +86,15 @@ pub fn read_paf(paf: &Path, hap1: &Indexed, hap2: &Indexed, threads: usize) -> R
 pub struct Block {
     /// from 1, along haplotype 1
     pub id: usize,
+    /// its place on haplotype 1
     pub target: Span,
+    /// its place on haplotype 2, on the forward strand
     pub query: Span,
+    /// whether haplotype 2 is on the other strand
     pub reverse: bool,
     /// the rank of its chain, best first, from 1
     pub chain: usize,
+    /// what is in it
     pub n: Tally,
 }
 
@@ -92,11 +108,17 @@ const SIZE_NAMES: [&str; 5] = ["1bp", "2bp", "3-49bp", "50-999bp", "1000bp+"];
 /// Counts over a stretch of haplotype 1.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tally {
+    /// bases aligned with one of haplotype 2, both A, C, G or T
     pub callable: u64,
+    /// SNPs
     pub snps: u64,
+    /// insertions in haplotype 2, of any length
     pub insertions: u64,
+    /// deletions in haplotype 2, of any length
     pub deletions: u64,
+    /// stretches replaced by others, at least one of 2 bases or more
     pub complex: u64,
+    /// the same differences by what the reads say of them
     pub reads: ReadTally,
 }
 
@@ -107,9 +129,9 @@ pub struct ReadTally {
     pub snps: [u64; 4],
     /// the same for indels and complex variants
     pub indels: [u64; 4],
-    /// k-mers looked up that both haplotypes have, and those of them on each
-    /// haplotype once
+    /// k-mers looked up that both haplotypes have
     pub shared: u64,
+    /// those of them that are on each haplotype once
     pub shared_once: u64,
 }
 
@@ -131,22 +153,33 @@ impl AddAssign for Tally {
 /// Counts over the genome.
 #[derive(Clone, Debug, Default)]
 pub struct Summary {
+    /// bases of haplotype 1
     pub hap1_bases: u64,
+    /// bases of haplotype 2
     pub hap2_bases: u64,
-    /// alignments read, those kept (whole or in part) as allelic, the blocks
-    /// they make, and the bases of each haplotype in them
+    /// alignments read
     pub alignments: usize,
+    /// alignments kept as allelic, whole or in part
     pub allelic: usize,
+    /// blocks they make, once neighbours are joined
     pub blocks: usize,
+    /// bases of haplotype 1 in the blocks
     pub hap1_aligned: u64,
+    /// bases of haplotype 2 in the blocks
     pub hap2_aligned: u64,
+    /// callable bases and differences
     pub n: Tally,
+    /// SNPs of each of [`CLASSES`]
     pub classes: [u64; 6],
     /// transitions where either haplotype has a CpG
     pub cpg_ts: u64,
+    /// insertions of each size class ([`SIZES`])
     pub ins_sizes: [u64; 5],
+    /// deletions of each size class
     pub del_sizes: [u64; 5],
+    /// bases inserted
     pub ins_bases: u64,
+    /// bases deleted
     pub del_bases: u64,
     /// indels left out: they hold a base that is not A, C, G, T or N
     pub ambiguous: u64,
@@ -155,11 +188,15 @@ pub struct Summary {
     /// indels at the start of their block that `bcftools norm` would move
     /// left out of it
     pub at_edge: u64,
+    /// inversions
     pub inversions: u64,
+    /// bases of haplotype 1 in them
     pub inverted_bases: u64,
     /// places where haplotype 2 joins two sequences of haplotype 1
     pub joins: u64,
+    /// identical tracts
     pub tracts: u64,
+    /// bases of haplotype 1 in them
     pub tract_bases: u64,
     /// the shortest tract
     pub tract_min: u64,
@@ -191,6 +228,7 @@ fn per_kb(n: u64, callable: u64) -> String {
 }
 
 impl Summary {
+    /// SNPs that are transitions (C>T and T>C, on either strand).
     pub fn transitions(&self) -> u64 {
         self.classes[2] + self.classes[4]
     }
@@ -546,6 +584,11 @@ fn writable(e: &Edit, t: &[u8], q: &[u8]) -> bool {
 /// index's path: `VCF.tbi`, or `VCF.csi` (as `tabix -C`) where haplotype 1 has
 /// a sequence longer than the 2^29 bases a `.tbi` can hold. An index of the
 /// other kind, left by an earlier run, is removed: htslib might read it.
+/// `longest` is the length of haplotype 1's longest sequence.
+///
+/// # Errors
+///
+/// If the VCF cannot be read or is not BGZF, or the index cannot be written.
 pub fn index_vcf(vcf: &Path, longest: u64, threads: usize) -> Result<PathBuf> {
     use mmbt::tabix::{self, Format, IndexOpts, Preset};
     let csi = longest > 1 << 29;
@@ -582,9 +625,13 @@ pub struct Outputs<'a> {
 
 /// What a run gives besides the VCF.
 pub struct Comparison {
+    /// the genome's totals
     pub summary: Summary,
+    /// the allelic blocks, in order along haplotype 1
     pub blocks: Vec<Block>,
+    /// which sequences pair up
     pub pairs: Pairs,
+    /// the identical tracts
     pub tracts: Vec<Tract>,
     /// for each sequence of haplotype 1, its windows
     pub windows: Vec<Vec<Tally>>,
@@ -593,6 +640,15 @@ pub struct Comparison {
 /// Calls the differences along the allelic ones of `alns`, writes the VCF,
 /// and gives the counts. With the reads' k-mers, each difference is checked
 /// against them.
+///
+/// The VCF and the counts do not depend on [`Options::threads`]. The VCF is not
+/// indexed: [`index_vcf`] does it.
+///
+/// # Errors
+///
+/// If the window length is 0, a FASTA or the k-mer table cannot be read, an
+/// alignment's path does not fit the bases, the k-mer table is not of this
+/// individual, or an output cannot be written.
 pub fn compare(alns: Vec<Alignment>, hap1: &Indexed, hap2: &Indexed, reads: Option<&Reads>, opts: &Options, out: Outputs) -> Result<Comparison> {
     if opts.window == 0 {
         bail!("windows must be at least 1 base long");

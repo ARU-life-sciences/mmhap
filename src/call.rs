@@ -20,30 +20,40 @@ use mmat::{Cigar, Op};
 /// strand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Edit {
+    /// where it starts in haplotype 1's stretch, from 0
     pub t: usize,
+    /// bases of haplotype 1 replaced; 0 for an insertion
     pub tl: usize,
+    /// where it starts in haplotype 2's stretch, from 0
     pub q: usize,
+    /// bases of haplotype 2 in their place; 0 for a deletion
     pub ql: usize,
 }
 
 /// What an [`Edit`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    /// one base for another, both A, C, G or T
     Snp,
     /// two bases that differ, at least one of them not A, C, G or T:
     /// nothing to call
     Unknown,
+    /// bases haplotype 2 has and haplotype 1 lacks
     Insertion,
+    /// bases haplotype 1 has and haplotype 2 lacks
     Deletion,
     /// bases of both haplotypes replaced, at least two of one of them
     Complex,
 }
 
+/// Whether `b` is A, C, G or T, in upper case.
 pub fn is_acgt(b: u8) -> bool {
     matches!(b, b'A' | b'C' | b'G' | b'T')
 }
 
 impl Edit {
+    /// What the edit is. `t` and `q` are the alignment's two stretches, as
+    /// given to [`edits`].
     pub fn kind(&self, t: &[u8], q: &[u8]) -> Kind {
         match (self.tl, self.ql) {
             (1, 1) if is_acgt(t[self.t]) && is_acgt(q[self.q]) => Kind::Snp,
@@ -72,8 +82,25 @@ impl Edit {
 
 /// The edits of an alignment, in order. `t` and `q` are its two stretches,
 /// uppercase, `q` on `t`'s strand. A gap at either end of the path has no
-/// base beside it that both haplotypes share, and is left out. An error if
-/// the path's matches and mismatches are not those of the bases.
+/// base beside it that both haplotypes share, and is left out.
+///
+/// # Errors
+///
+/// If the path's matches and mismatches are not those of the bases, or it
+/// does not cover both stretches from end to end.
+///
+/// # Examples
+///
+/// ```
+/// use mmhap::call::{Edit, Kind, edits};
+///
+/// // the aligner put the missing A at the end of the run; it goes to its start
+/// let (t, q) = (b"GCAAAT", b"GCAAC");
+/// let e = edits(t, q, &"4=1D1X".parse()?)?;
+/// assert_eq!(e, [Edit { t: 2, tl: 1, q: 2, ql: 0 }, Edit { t: 5, tl: 1, q: 4, ql: 1 }]);
+/// assert_eq!([e[0].kind(t, q), e[1].kind(t, q)], [Kind::Deletion, Kind::Snp]);
+/// # Ok::<(), anyhow::Error>(())
+/// ```
 pub fn edits(t: &[u8], q: &[u8], path: &Cigar) -> Result<Vec<Edit>> {
     let mut out: Vec<Edit> = Vec::new();
     let (mut i, mut j) = (0, 0);

@@ -20,11 +20,13 @@ use rayon::prelude::*;
 /// An alignment kept as allelic.
 #[derive(Clone, Debug)]
 pub struct Allelic {
+    /// the alignment, haplotype 1 its target
     pub aln: Alignment,
     /// the rank of its chain, best first, from 0
     pub chain: usize,
 }
 
+/// Which gaps [`join`] closes.
 #[derive(Clone, Debug)]
 pub struct Options {
     /// the longest gap joined, on either haplotype
@@ -241,7 +243,13 @@ pub fn across(t: &[u8], q: &[u8], untidy: usize) -> Option<Cigar> {
     Some(path)
 }
 
-/// Joins the alignments of `kept`, which must be in order along haplotype 1.
+/// Joins neighbouring alignments of `kept`, which must be in order along
+/// haplotype 1, on `pool`'s threads. The result is in the same order, and does
+/// not depend on the number of threads.
+///
+/// # Errors
+///
+/// If a gap's bases cannot be read from the FASTA files.
 pub fn join(kept: Vec<Allelic>, hap1: &Indexed, hap2: &Indexed, pool: &rayon::ThreadPool, opts: &Options) -> Result<Vec<Allelic>> {
     // each one's place along haplotype 2
     let mut order: Vec<usize> = (0..kept.len()).collect();

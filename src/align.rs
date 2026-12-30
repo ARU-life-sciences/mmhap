@@ -9,7 +9,12 @@ use std::path::Path;
 
 /// Aligns haplotype 2 (the query) with haplotype 1 (the target), as
 /// `mmat align -F pafx hap2 hap1` does. Sequences are numbered as in the
-/// FASTA indexes.
+/// FASTA indexes. mmat puts its temporary files in `$TMPDIR`.
+///
+/// # Errors
+///
+/// If a FASTA cannot be read, an index is not of the same sequences as its
+/// FASTA, mmat fails, or the haplotypes have no alignments.
 pub fn align(hap1: (&Path, &Indexed), hap2: (&Path, &Indexed), threads: usize) -> Result<Vec<Alignment>> {
     let open = |(path, index): (&Path, &Indexed)| {
         let g = Genome::open(path).with_context(|| format!("cannot read {}", path.display()))?;

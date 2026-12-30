@@ -65,6 +65,8 @@ let c = compare(alns, &hap1, &hap2, None, &Options::default(), out)?;
 println!("{} SNPs in {} bases", c.summary.n.snps, c.summary.n.callable);
 ```
 
+The crate docs are a guide to the library, with tested examples (`cargo doc --open --no-deps`).
+
 ## Output
 
 `PREFIX.vcf.gz` is on haplotype 1's coordinates, with genotype `0|1`. Insertions and deletions of any

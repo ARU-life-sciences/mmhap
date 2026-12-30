@@ -66,10 +66,13 @@ const LONG: u64 = 1000;
 pub struct Counts {
     /// reference bases covered by exactly one alignment
     pub once: u64,
+    /// transitions (A with G, C with T)
     pub ts: u64,
+    /// transversions
     pub tv: u64,
-    /// 1 bp, 2 bp, 3 to -g, -g to 1,000, 1,000 or more
+    /// deletions by length: 1 bp, 2 bp, 3 to -g, -g to 1,000, 1,000 or more
     pub del: [u64; 5],
+    /// insertions, by the same lengths
     pub ins: [u64; 5],
     /// alignments long enough to call from, but without a `cs:Z:` tag
     pub no_cs: u64,
@@ -138,7 +141,11 @@ pub struct Input {
 }
 
 impl Input {
-    /// Reads `path` (`-` for stdin).
+    /// Reads the PAF `path` (`-` for stdin), plain or compressed.
+    ///
+    /// # Errors
+    ///
+    /// If the file cannot be read, or a line is not PAF.
     pub fn read(path: &std::path::Path, threads: usize, opts: &Options) -> Result<Input> {
         let mut alns = Vec::new();
         let mut read = 0;
@@ -237,6 +244,27 @@ fn cs_ops(cs: &str) -> impl Iterator<Item = Result<(u8, &str)>> {
 /// Writes the variants of `input` to `out`: as VCF if there is a
 /// `reference`, else as text (`R`, a stretch covered once, and `V`, a
 /// variant).
+///
+/// # Errors
+///
+/// If `out` cannot be written, the reference cannot be read, or its bases or
+/// sequences are not those of the PAF.
+///
+/// # Examples
+///
+/// ```
+/// use mmhap::paftools::{Input, Options, call};
+///
+/// let paf = std::env::temp_dir().join(format!("mmhap-doc-{}.paf", std::process::id()));
+/// std::fs::write(&paf, "h2\t100\t0\t100\t+\th1\t100\t0\t100\t99\t100\t60\tcs:Z::49*ag:50\n")?;
+/// let opts = Options { min_cov_len: 50, min_var_len: 50, ..Options::default() };
+/// let mut out = Vec::new();
+/// let n = call(&Input::read(&paf, 1, &opts)?, None, &opts, &mut out)?;
+/// assert_eq!((n.once, n.ts, n.tv), (100, 1, 0));
+/// assert!(String::from_utf8(out)?.contains("V\th1\t49\t50\t"));
+/// # std::fs::remove_file(&paf)?;
+/// # Ok::<(), anyhow::Error>(())
+/// ```
 pub fn call(input: &Input, reference: Option<&Indexed>, opts: &Options, out: &mut dyn Write) -> Result<Counts> {
     let mut n = Counts::default();
     if let Some(f) = reference {

@@ -9,14 +9,16 @@ use std::collections::BTreeMap;
 /// What two sequences have aligned with each other.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Shared {
-    /// bases of haplotype 1's and of haplotype 2's
+    /// bases of haplotype 1's sequence
     pub hap1: u64,
+    /// bases of haplotype 2's
     pub hap2: u64,
     /// haplotype 1's on the same strand
     pub forward: u64,
 }
 
 impl Shared {
+    /// Whether most of it is on opposite strands.
     pub fn reverse(&self) -> bool {
         self.forward * 2 < self.hap1
     }
@@ -25,14 +27,19 @@ impl Shared {
 /// The sequences that pair up: each is the other's best, by aligned bases.
 #[derive(Clone, Debug, Default)]
 pub struct Pairs {
+    /// what each two sequences (haplotype 1's index, haplotype 2's) have
+    /// aligned
     pub shared: BTreeMap<(usize, usize), Shared>,
     /// for each sequence of haplotype 1, the one of haplotype 2 it has most
-    /// aligned with; and the other way round
+    /// aligned with
     pub best1: Vec<Option<usize>>,
+    /// the same for each sequence of haplotype 2
     pub best2: Vec<Option<usize>>,
 }
 
 impl Pairs {
+    /// Adds up the blocks. `n1` and `n2` are the numbers of sequences of
+    /// haplotypes 1 and 2.
     pub fn new(blocks: &[Block], n1: usize, n2: usize) -> Pairs {
         let mut p = Pairs { shared: BTreeMap::new(), best1: vec![None; n1], best2: vec![None; n2] };
         for b in blocks {
@@ -102,23 +109,43 @@ impl Pairs {
 pub enum Event {
     /// haplotype 1's `start..end` is turned round in haplotype 2, where it is
     /// `h2.1..h2.2` of sequence `h2.0`
-    Inversion { seq: usize, start: u64, end: u64, h2: (usize, u64, u64) },
+    Inversion {
+        /// haplotype 1's sequence
+        seq: usize,
+        /// its first base, from 0
+        start: u64,
+        /// the base after its last
+        end: u64,
+        /// haplotype 2's sequence, start and end
+        h2: (usize, u64, u64),
+    },
     /// two places of haplotype 1 that haplotype 2 joins
-    Join { a: End, b: End, h2: (usize, u64) },
+    Join {
+        /// the side that comes first along haplotype 2
+        a: End,
+        /// the side after it
+        b: End,
+        /// haplotype 2's sequence, and the place of the join in it
+        h2: (usize, u64),
+    },
 }
 
 /// One side of a join: haplotype 1's base `pos` (from 0), the last before the
 /// break; the sequence kept runs left of it, or right.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct End {
+    /// haplotype 1's sequence
     pub seq: usize,
+    /// the base at the break, from 0
     pub pos: u64,
+    /// whether the sequence kept runs left of it
     pub left: bool,
 }
 
-/// The shortest inversion, in aligned bases, and the shortest stretch of
-/// another chromosome that counts as moved.
+/// The shortest inversion, in aligned bases.
 pub const MIN_INVERSION: u64 = 1000;
+/// The shortest stretch of another chromosome that counts as moved, in
+/// aligned bases.
 pub const MIN_MOVED: u64 = 20_000;
 
 /// Blocks of an inversion are at most this far apart, or as far as they have
@@ -271,6 +298,14 @@ pub fn events(blocks: &[Block], pairs: &Pairs) -> Vec<Event> {
 
 /// The VCF ALT of the record at `here` for a join with `there`, whose
 /// sequence is `name`; `base` is the reference base at `here`.
+///
+/// ```
+/// use mmhap::layout::{End, breakend};
+///
+/// // chr1 up to base 100 (from 1), then chr2 from base 501
+/// let (a, b) = (End { seq: 0, pos: 99, left: true }, End { seq: 1, pos: 500, left: false });
+/// assert_eq!(breakend(a, b, "chr2", b'G'), "G[chr2:501[");
+/// ```
 pub fn breakend(here: End, there: End, name: &str, base: u8) -> String {
     let (base, at) = (base as char, there.pos + 1);
     let b = if there.left { ']' } else { '[' };
@@ -295,9 +330,13 @@ impl Default for TractOptions {
 /// A stretch of haplotype 1 that haplotype 2 has the same.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tract {
+    /// haplotype 1's sequence
     pub seq: usize,
+    /// its first base, from 0
     pub start: u64,
+    /// the base after its last
     pub end: u64,
+    /// haplotype 2's sequence
     pub query: usize,
     /// SNPs, complex variants and long indels in it
     pub differences: u64,
@@ -309,8 +348,11 @@ pub struct Tract {
 /// the bases that count against a tract besides the difference itself.
 #[derive(Clone, Copy, Debug)]
 pub struct Mark {
+    /// where it starts, from 0
     pub at: u64,
+    /// bases of haplotype 1 it takes
     pub len: u64,
+    /// bases it counts against a tract
     pub cost: u64,
 }
 

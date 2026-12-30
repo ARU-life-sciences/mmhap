@@ -8,6 +8,12 @@ use std::path::Path;
 /// Calls `each` with every record of `path` (`-` for stdin) and its line.
 /// Empty lines and `#` lines are passed over, as are unmapped queries
 /// (target `*`).
+///
+/// # Errors
+///
+/// If the file cannot be read, a line is not PAF, an alignment's ends are not
+/// within its sequences, or `each` returns an error. The message names the
+/// file and the line.
 pub fn read(path: &Path, threads: usize, mut each: impl FnMut(Record, &str) -> Result<()>) -> Result<()> {
     let what = if path.as_os_str() == "-" { "stdin".to_string() } else { path.display().to_string() };
     let (src, _) = mmft::io::input::open(path, threads).with_context(|| format!("cannot open {what}"))?;

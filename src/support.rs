@@ -65,7 +65,8 @@ pub struct Depth {
 
 impl Depth {
     /// From the counts of k-mers both haplotypes have: half the commonest,
-    /// smoothed over a tenth of its value either way.
+    /// smoothed over a tenth of its value either way. `None` if no count is
+    /// over 1.
     pub fn of_shared(counts: impl IntoIterator<Item = u16>) -> Option<Depth> {
         let mut n = vec![0u64; 1 << 15];
         for c in counts {
@@ -100,6 +101,17 @@ impl Depth {
         f64::from(c) >= self.many() && f64::from(c) < self.one * 3.0
     }
 
+    /// What two alleles' counts say of the difference between them.
+    ///
+    /// ```
+    /// use mmhap::support::{Depth, Verdict};
+    ///
+    /// let reads = Depth { one: 20.0 };
+    /// assert_eq!(reads.verdict([Some(19), Some(23)]), Verdict::Confirmed);
+    /// assert_eq!(reads.verdict([Some(41), Some(0)]), Verdict::Unseen);
+    /// assert_eq!(reads.verdict([Some(20), Some(40)]), Verdict::Multi);
+    /// assert_eq!(reads.verdict([Some(20), None]), Verdict::Unknown);
+    /// ```
     pub fn verdict(&self, c: Counts) -> Verdict {
         let [Some(a), Some(b)] = c.map(|c| c.map(f64::from)) else {
             // one allele alone can still be missing from the reads
@@ -179,6 +191,10 @@ pub struct Lookup<'a> {
 
 impl Reads {
     /// Opens a table (`reads`, `reads.ktab`).
+    ///
+    /// # Errors
+    ///
+    /// If the table cannot be read, or its k is under 15.
     pub fn open(path: &Path) -> Result<Reads> {
         let table = Table::open(path).with_context(|| format!("cannot read the k-mer table {}", path.display()))?;
         if table.k() < 15 {
@@ -187,27 +203,35 @@ impl Reads {
         Ok(Reads { table })
     }
 
+    /// The length of the table's k-mers.
     pub fn k(&self) -> usize {
         self.table.k()
     }
 
-    /// Counts are looked up on `pool`'s threads.
+    /// A lookup of many blocks' k-mers, on `pool`'s threads.
     pub fn lookup<'a>(&'a self, pool: &'a rayon::ThreadPool) -> Lookup<'a> {
         Lookup { reads: self, pool, kmers: vec![], places: vec![], blocks: vec![], pending: 0, starts: vec![], next: (0, 0) }
     }
 }
 
-/// A block's k-mers: `(k-mer, index)`, the index 2 for each edit, or
-/// [`SHARED`] and the shared k-mer's number.
+/// A block's k-mers, from [`Reads::kmers`] to [`Lookup::push`].
 #[derive(Default)]
 pub struct Kmers {
+    /// each k-mer and its index: two for each edit, or [`SHARED`] and the
+    /// shared k-mer's number
     queries: Vec<(Kmer, u32)>,
     edits: usize,
     shared: Vec<u32>,
 }
 
 impl Reads {
-    /// The k-mers to look up for a block at `start` of its sequence.
+    /// The k-mers to look up for a block at `start` of its sequence: `t` and
+    /// `q` are its two stretches, and `edits` the differences between them
+    /// ([`crate::call::edits`]).
+    ///
+    /// # Errors
+    ///
+    /// If a k-mer cannot be made of the bases.
     pub fn kmers(&self, t: &[u8], q: &[u8], edits: &[Edit], start: u64) -> Result<Kmers> {
         let k = self.k();
         let mut o = Kmers { edits: edits.len(), ..Default::default() };
@@ -241,7 +265,12 @@ impl Reads {
 }
 
 impl Lookup<'_> {
-    /// Adds the next block's k-mers.
+    /// Adds the next block's k-mers. Once there are enough of them, they are
+    /// looked up in one pass over the table.
+    ///
+    /// # Errors
+    ///
+    /// If the table cannot be read.
     pub fn push(&mut self, b: Kmers) -> Result<()> {
         if self.kmers.len() + b.queries.len() > PASS {
             self.flush()?;
@@ -280,7 +309,13 @@ impl Lookup<'_> {
         Ok(())
     }
 
-    /// The counts of every block, and the depth they point to.
+    /// The counts of every block, in the order they were added, and the
+    /// depth they point to.
+    ///
+    /// # Errors
+    ///
+    /// If the table cannot be read, or holds none of the k-mers that the
+    /// haplotypes share, so that it cannot be of the same individual.
     pub fn finish(mut self) -> Result<(Vec<Block>, Depth)> {
         self.flush()?;
         let depth = Depth::of_shared(self.blocks.iter().flat_map(|b| b.shared.iter().map(|s| s.1)));
