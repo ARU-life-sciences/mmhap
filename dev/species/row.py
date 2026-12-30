@@ -12,6 +12,8 @@ The species' columns from species.tsv, every measure of summary.tsv, and:
 """
 import collections, csv, gzip, sys
 
+# an insertion's sequence can be longer than the 131,072 characters csv allows
+csv.field_size_limit(1 << 30)
 lst, tolid, prefix, timefile = sys.argv[1:5]
 
 

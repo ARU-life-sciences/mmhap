@@ -452,9 +452,9 @@ dependencies = [
 
 [[package]]
 name = "mmvt"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fce70d7f8a4af89066c85a4e7d95eb3d2d09168293bb3ae1c4a3e40c024801cb"
+checksum = "fe81a16348a495e4345d43b21f3d3ebdb7bddd5ca8d37853960d60c539cb87e6"
 dependencies = [
  "anyhow",
  "itoa",
